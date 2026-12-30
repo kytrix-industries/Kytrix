@@ -7243,7 +7243,24 @@ async fn wallet_pagination_500_threshold_and_truncation_matrix() {
                     .collect();
                 serde_json::to_string(&batch).unwrap()
             }
-            ("userFillsByTime", "fills_10k_cap") => {
+            ("userFillsByTime", "fills_crosses_10k") => {
+                let offset = (start_time - 1_000_000).max(0) as usize;
+                let total = 12_500usize;
+                let count = total.saturating_sub(offset).min(2_000);
+                let batch: Vec<serde_json::Value> = (0..count)
+                    .map(|i| {
+                        let ts = start_time + i as i64 + 1;
+                        serde_json::json!({
+                            "coin": "BTC", "px": "67000.0", "sz": "0.01", "side": "B",
+                            "time": ts, "startPosition": "0.0", "closedPnl": "0.0",
+                            "oid": ts as u64, "crossed": false, "fee": "0.01",
+                            "feeToken": "USDC", "tid": ts as u64
+                        })
+                    })
+                    .collect();
+                serde_json::to_string(&batch).unwrap()
+            }
+            ("userFillsByTime", "fills_8_page_cap") => {
                 let batch: Vec<serde_json::Value> = (0..2_000)
                     .map(|i| {
                         let ts = start_time + i as i64 + 1;
@@ -7253,6 +7270,51 @@ async fn wallet_pagination_500_threshold_and_truncation_matrix() {
                             "time": ts, "startPosition": "0.0", "closedPnl": "0.0",
                             "oid": ts as u64, "crossed": false, "fee": "0.01",
                             "feeToken": "USDC", "tid": ts as u64
+                        })
+                    })
+                    .collect();
+                serde_json::to_string(&batch).unwrap()
+            }
+            ("userFillsByTime", "fills_same_ms_then_short") => {
+                let batch: Vec<serde_json::Value> = if start_time == 1_000_000 {
+                    (0..2_000)
+                        .map(|i| {
+                            serde_json::json!({
+                                "coin": "BTC", "px": "67000.0", "sz": "0.01", "side": "B",
+                                "time": 1_000_000i64, "startPosition": "0.0", "closedPnl": "0.0",
+                                "oid": i as u64 + 1, "crossed": false, "fee": "0.01",
+                                "feeToken": "USDC", "tid": i as u64 + 1
+                            })
+                        })
+                        .collect()
+                } else {
+                    (0..10)
+                        .map(|i| {
+                            let ts = start_time + i as i64 + 1;
+                            serde_json::json!({
+                                "coin": "BTC", "px": "67000.0", "sz": "0.01", "side": "B",
+                                "time": ts, "startPosition": "0.0", "closedPnl": "0.0",
+                                "oid": ts as u64, "crossed": false, "fee": "0.01",
+                                "feeToken": "USDC", "tid": ts as u64
+                            })
+                        })
+                        .collect()
+                };
+                serde_json::to_string(&batch).unwrap()
+            }
+            ("userFillsByTime", "fills_route_filtered_end_repeat") => {
+                let batch: Vec<serde_json::Value> = (0..2_000)
+                    .map(|i| {
+                        let ts = if i + 1 == 2_000 {
+                            1_002_000i64
+                        } else {
+                            1_000_000i64 + i as i64 + 1
+                        };
+                        serde_json::json!({
+                            "coin": "HYPE/USDC", "px": "20.0", "sz": "1.0", "side": "B",
+                            "time": ts, "startPosition": "0.0", "closedPnl": "0.0",
+                            "oid": i as u64 + 10_000, "crossed": false, "fee": "0.01",
+                            "feeToken": "USDC", "tid": i as u64 + 10_000
                         })
                     })
                     .collect();
@@ -7421,8 +7483,8 @@ async fn wallet_pagination_500_threshold_and_truncation_matrix() {
     assert_eq!(l_cap.items.len(), 64 * 500);
     assert!(l_cap.truncated);
 
-    *scenario.lock() = SmolStr::new_static("fills_10k_cap");
-    let fills_10k = adapter
+    *scenario.lock() = SmolStr::new_static("fills_crosses_10k");
+    let fills_12k = adapter
         .user_fills_by_time(
             &ctx,
             vec![perp_route.clone()],
@@ -7432,8 +7494,50 @@ async fn wallet_pagination_500_threshold_and_truncation_matrix() {
         )
         .await
         .unwrap();
-    assert_eq!(fills_10k.items.len(), 5_000);
-    assert!(fills_10k.truncated);
+    assert_eq!(fills_12k.items.len(), 12_500);
+    assert!(!fills_12k.truncated);
+
+    *scenario.lock() = SmolStr::new_static("fills_8_page_cap");
+    let fills_cap = adapter
+        .user_fills_by_time(
+            &ctx,
+            vec![perp_route.clone()],
+            user,
+            UnixMillis::new(1_000_000).unwrap(),
+            UnixMillis::new(90_000_000).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fills_cap.items.len(), 8_000);
+    assert!(fills_cap.truncated);
+
+    *scenario.lock() = SmolStr::new_static("fills_same_ms_then_short");
+    let fills_same_ms = adapter
+        .user_fills_by_time(
+            &ctx,
+            vec![perp_route.clone()],
+            user,
+            UnixMillis::new(1_000_000).unwrap(),
+            UnixMillis::new(90_000_000).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fills_same_ms.items.len(), 2_010);
+    assert!(fills_same_ms.truncated);
+
+    *scenario.lock() = SmolStr::new_static("fills_route_filtered_end_repeat");
+    let fills_filtered = adapter
+        .user_fills_by_time(
+            &ctx,
+            vec![perp_route.clone()],
+            user,
+            UnixMillis::new(1_000_000).unwrap(),
+            UnixMillis::new(1_002_000).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(fills_filtered.items.is_empty());
+    assert!(fills_filtered.truncated);
 
     *scenario.lock() = SmolStr::new_static("hist_2k_cap");
     let hist_2k = adapter

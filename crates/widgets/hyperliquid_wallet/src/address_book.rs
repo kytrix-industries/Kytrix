@@ -47,6 +47,19 @@ const fn default_schema_version() -> u16 {
     ADDRESS_BOOK_SCHEMA_VERSION
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ReorderPlacement {
+    Before,
+    After,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MutationKind {
+    None,
+    MetadataOrOrder,
+    Membership,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WalletStreamMode {
@@ -309,13 +322,13 @@ impl AddressBookDocument {
         self.bundles.iter().find(|b| &b.id == id)
     }
 
-    pub fn sorted_wallets_for_sidebar(&self) -> Vec<&WalletEntry> {
+    pub fn ordered_wallets(&self) -> Vec<&WalletEntry> {
         let mut items: Vec<&WalletEntry> = self.wallets.iter().collect();
         items.sort_by_key(|w| !w.pinned);
         items
     }
 
-    pub fn sorted_bundles_for_sidebar(&self) -> Vec<&WalletBundle> {
+    pub fn ordered_bundles(&self) -> Vec<&WalletBundle> {
         let mut items: Vec<&WalletBundle> = self.bundles.iter().collect();
         items.sort_by_key(|b| !b.pinned);
         items
@@ -341,6 +354,7 @@ impl AddressBookDocument {
 pub struct AddressBookSnapshot {
     pub document: AddressBookDocument,
     pub generation: u64,
+    pub membership_gen: u64,
 }
 
 impl AddressBookSnapshot {
@@ -602,7 +616,8 @@ impl Drop for AddressBookWakerGuard {
 pub struct HyperliquidAddressBookStore {
     path: Option<PathBuf>,
     current: ArcSwap<AddressBookSnapshot>,
-    write_lock: Mutex<u64>,
+    write_lock: Mutex<(u64, u64)>,
+    membership_gen: AtomicU64,
     watch_tx: watch::Sender<Arc<AddressBookSnapshot>>,
     wakers: Arc<Mutex<Vec<RegisteredWaker>>>,
     next_waker_id: AtomicU64,
@@ -616,13 +631,15 @@ impl HyperliquidAddressBookStore {
         let snapshot = Arc::new(AddressBookSnapshot {
             document: doc,
             generation: 1,
+            membership_gen: 1,
         });
         let (watch_tx, _) = watch::channel(Arc::clone(&snapshot));
         Ok((
             Self {
                 path: Some(path),
                 current: ArcSwap::from(snapshot),
-                write_lock: Mutex::new(1),
+                write_lock: Mutex::new((1, 1)),
+                membership_gen: AtomicU64::new(1),
                 watch_tx,
                 wakers: Arc::new(Mutex::new(Vec::new())),
                 next_waker_id: AtomicU64::new(1),
@@ -637,13 +654,15 @@ impl HyperliquidAddressBookStore {
         let snapshot = Arc::new(AddressBookSnapshot {
             document: seed,
             generation: 1,
+            membership_gen: 1,
         });
         let (watch_tx, _) = watch::channel(Arc::clone(&snapshot));
         let (error_tx, _) = watch::channel(None);
         Ok(Self {
             path: None,
             current: ArcSwap::from(snapshot),
-            write_lock: Mutex::new(1),
+            write_lock: Mutex::new((1, 1)),
+            membership_gen: AtomicU64::new(1),
             watch_tx,
             wakers: Arc::new(Mutex::new(Vec::new())),
             next_waker_id: AtomicU64::new(1),
@@ -655,13 +674,15 @@ impl HyperliquidAddressBookStore {
         let snapshot = Arc::new(AddressBookSnapshot {
             document: AddressBookDocument::default(),
             generation: 1,
+            membership_gen: 1,
         });
         let (watch_tx, _) = watch::channel(Arc::clone(&snapshot));
         let (error_tx, _) = watch::channel(None);
         Self {
             path: None,
             current: ArcSwap::from(snapshot),
-            write_lock: Mutex::new(1),
+            write_lock: Mutex::new((1, 1)),
+            membership_gen: AtomicU64::new(1),
             watch_tx,
             wakers: Arc::new(Mutex::new(Vec::new())),
             next_waker_id: AtomicU64::new(1),
@@ -682,6 +703,11 @@ impl HyperliquidAddressBookStore {
     #[inline]
     pub fn generation(&self) -> u64 {
         self.current.load().generation
+    }
+
+    #[inline]
+    pub fn membership_gen(&self) -> u64 {
+        self.membership_gen.load(Ordering::Acquire)
     }
 
     pub fn permanent_ws_count(&self) -> usize {
@@ -764,7 +790,7 @@ impl HyperliquidAddressBookStore {
                 created_at_ms: draft.created_at_ms,
             };
             doc.wallets.push(entry.clone());
-            Ok((entry, true))
+            Ok((entry, MutationKind::Membership))
         })
     }
 
@@ -793,7 +819,14 @@ impl HyperliquidAddressBookStore {
                 entry.color_slot = next_color;
                 entry.alerts_enabled = edit.alerts_enabled;
             }
-            Ok((entry.clone(), changed))
+            Ok((
+                entry.clone(),
+                if changed {
+                    MutationKind::MetadataOrOrder
+                } else {
+                    MutationKind::None
+                },
+            ))
         })
     }
 
@@ -803,10 +836,10 @@ impl HyperliquidAddressBookStore {
                 return Err(AddressBookError::WalletNotFound(address));
             };
             if entry.pinned == pinned {
-                return Ok((false, false));
+                return Ok((false, MutationKind::None));
             }
             entry.pinned = pinned;
-            Ok((true, true))
+            Ok((true, MutationKind::MetadataOrOrder))
         })
     }
 
@@ -820,10 +853,10 @@ impl HyperliquidAddressBookStore {
                 return Err(AddressBookError::WalletNotFound(address));
             };
             if entry.alerts_enabled == enabled {
-                return Ok((entry.clone(), false));
+                return Ok((entry.clone(), MutationKind::None));
             }
             entry.alerts_enabled = enabled;
-            Ok((entry.clone(), true))
+            Ok((entry.clone(), MutationKind::MetadataOrOrder))
         })
     }
 
@@ -837,7 +870,7 @@ impl HyperliquidAddressBookStore {
                 return Err(AddressBookError::WalletNotFound(address));
             };
             if doc.wallets[pos].stream_mode == mode {
-                return Ok((false, false));
+                return Ok((false, MutationKind::None));
             }
             if mode == WalletStreamMode::RealtimeWs
                 && doc.permanent_ws_count() >= MAX_REALTIME_WS_SLOTS
@@ -848,7 +881,7 @@ impl HyperliquidAddressBookStore {
                 });
             }
             doc.wallets[pos].stream_mode = mode;
-            Ok((true, true))
+            Ok((true, MutationKind::Membership))
         })
     }
 
@@ -857,26 +890,25 @@ impl HyperliquidAddressBookStore {
         upgrade: EvmAddress,
         downgrade: EvmAddress,
     ) -> Result<Arc<AddressBookSnapshot>, AddressBookError> {
-        let mut gen_lock = self.write_lock.lock();
-        let previous = self.current.load_full();
-        let mut doc = previous.document.clone();
-        if upgrade == downgrade {
-            return Err(AddressBookError::InvalidSwap { upgrade, downgrade });
-        }
-        let Some(up_idx) = doc.wallets.iter().position(|w| w.address == upgrade) else {
-            return Err(AddressBookError::WalletNotFound(upgrade));
-        };
-        let Some(down_idx) = doc.wallets.iter().position(|w| w.address == downgrade) else {
-            return Err(AddressBookError::WalletNotFound(downgrade));
-        };
-        if doc.wallets[up_idx].stream_mode != WalletStreamMode::RestPoll
-            || doc.wallets[down_idx].stream_mode != WalletStreamMode::RealtimeWs
-        {
-            return Err(AddressBookError::InvalidSwap { upgrade, downgrade });
-        }
-        doc.wallets[down_idx].stream_mode = WalletStreamMode::RestPoll;
-        doc.wallets[up_idx].stream_mode = WalletStreamMode::RealtimeWs;
-        Ok(self.commit_locked(&mut gen_lock, doc))
+        self.mutate_with_snapshot(|doc| {
+            if upgrade == downgrade {
+                return Err(AddressBookError::InvalidSwap { upgrade, downgrade });
+            }
+            let Some(up_idx) = doc.wallets.iter().position(|w| w.address == upgrade) else {
+                return Err(AddressBookError::WalletNotFound(upgrade));
+            };
+            let Some(down_idx) = doc.wallets.iter().position(|w| w.address == downgrade) else {
+                return Err(AddressBookError::WalletNotFound(downgrade));
+            };
+            if doc.wallets[up_idx].stream_mode != WalletStreamMode::RestPoll
+                || doc.wallets[down_idx].stream_mode != WalletStreamMode::RealtimeWs
+            {
+                return Err(AddressBookError::InvalidSwap { upgrade, downgrade });
+            }
+            doc.wallets[down_idx].stream_mode = WalletStreamMode::RestPoll;
+            doc.wallets[up_idx].stream_mode = WalletStreamMode::RealtimeWs;
+            Ok(MutationKind::Membership)
+        })
     }
 
     pub fn remove_wallet(&self, address: EvmAddress) -> Result<WalletEntry, AddressBookError> {
@@ -888,7 +920,7 @@ impl HyperliquidAddressBookStore {
             for bundle in &mut doc.bundles {
                 bundle.members.retain(|member| *member != address);
             }
-            Ok((removed, true))
+            Ok((removed, MutationKind::Membership))
         })
     }
 
@@ -919,7 +951,7 @@ impl HyperliquidAddressBookStore {
                 include_sub_accounts: draft.include_sub_accounts,
             };
             doc.bundles.push(bundle.clone());
-            Ok((bundle, true))
+            Ok((bundle, MutationKind::Membership))
         })
     }
 
@@ -954,10 +986,19 @@ impl HyperliquidAddressBookStore {
                 include_sub_accounts: edit.include_sub_accounts,
             };
             if *target == next {
-                return Ok((next, false));
+                return Ok((next, MutationKind::None));
             }
+            let membership_changed = target.members != next.members
+                || target.include_sub_accounts != next.include_sub_accounts;
             *target = next.clone();
-            Ok((next, true))
+            Ok((
+                next,
+                if membership_changed {
+                    MutationKind::Membership
+                } else {
+                    MutationKind::MetadataOrOrder
+                },
+            ))
         })
     }
 
@@ -967,10 +1008,10 @@ impl HyperliquidAddressBookStore {
                 return Err(AddressBookError::BundleNotFound(id.clone()));
             };
             if bundle.pinned == pinned {
-                return Ok((false, false));
+                return Ok((false, MutationKind::None));
             }
             bundle.pinned = pinned;
-            Ok((true, true))
+            Ok((true, MutationKind::MetadataOrOrder))
         })
     }
 
@@ -980,7 +1021,63 @@ impl HyperliquidAddressBookStore {
                 return Err(AddressBookError::BundleNotFound(id.clone()));
             };
             let removed = doc.bundles.remove(pos);
-            Ok((removed, true))
+            Ok((removed, MutationKind::Membership))
+        })
+    }
+
+    pub fn reorder_wallet_within_band(
+        &self,
+        source: EvmAddress,
+        anchor: EvmAddress,
+        placement: ReorderPlacement,
+    ) -> Result<bool, AddressBookError> {
+        self.mutate(|doc| {
+            let Some(src_idx) = doc.wallets.iter().position(|w| w.address == source) else {
+                return Err(AddressBookError::WalletNotFound(source));
+            };
+            let Some(anc_idx) = doc.wallets.iter().position(|w| w.address == anchor) else {
+                return Err(AddressBookError::WalletNotFound(anchor));
+            };
+            if src_idx == anc_idx || doc.wallets[src_idx].pinned != doc.wallets[anc_idx].pinned {
+                return Ok((false, MutationKind::None));
+            }
+            let moved = reorder_vec_item(&mut doc.wallets, src_idx, anc_idx, placement);
+            Ok((
+                moved,
+                if moved {
+                    MutationKind::MetadataOrOrder
+                } else {
+                    MutationKind::None
+                },
+            ))
+        })
+    }
+
+    pub fn reorder_bundle_within_band(
+        &self,
+        source: &BundleId,
+        anchor: &BundleId,
+        placement: ReorderPlacement,
+    ) -> Result<bool, AddressBookError> {
+        self.mutate(|doc| {
+            let Some(src_idx) = doc.bundles.iter().position(|b| &b.id == source) else {
+                return Err(AddressBookError::BundleNotFound(source.clone()));
+            };
+            let Some(anc_idx) = doc.bundles.iter().position(|b| &b.id == anchor) else {
+                return Err(AddressBookError::BundleNotFound(anchor.clone()));
+            };
+            if src_idx == anc_idx || doc.bundles[src_idx].pinned != doc.bundles[anc_idx].pinned {
+                return Ok((false, MutationKind::None));
+            }
+            let moved = reorder_vec_item(&mut doc.bundles, src_idx, anc_idx, placement);
+            Ok((
+                moved,
+                if moved {
+                    MutationKind::MetadataOrOrder
+                } else {
+                    MutationKind::None
+                },
+            ))
         })
     }
 
@@ -1000,31 +1097,52 @@ impl HyperliquidAddressBookStore {
 
     fn mutate<T>(
         &self,
-        f: impl FnOnce(&mut AddressBookDocument) -> Result<(T, bool), AddressBookError>,
+        f: impl FnOnce(&mut AddressBookDocument) -> Result<(T, MutationKind), AddressBookError>,
     ) -> Result<T, AddressBookError> {
         let mut gen_lock = self.write_lock.lock();
         let previous = self.current.load_full();
         let mut candidate = previous.document.clone();
-        let (out, changed) = f(&mut candidate)?;
-        if changed {
-            let _ = self.commit_locked(&mut gen_lock, candidate);
+        let (out, kind) = f(&mut candidate)?;
+        if kind != MutationKind::None {
+            let _ = self.commit_locked(&mut gen_lock, candidate, kind);
         }
         Ok(out)
     }
 
+    fn mutate_with_snapshot(
+        &self,
+        f: impl FnOnce(&mut AddressBookDocument) -> Result<MutationKind, AddressBookError>,
+    ) -> Result<Arc<AddressBookSnapshot>, AddressBookError> {
+        let mut gen_lock = self.write_lock.lock();
+        let previous = self.current.load_full();
+        let mut candidate = previous.document.clone();
+        let kind = f(&mut candidate)?;
+        if kind != MutationKind::None {
+            Ok(self.commit_locked(&mut gen_lock, candidate, kind))
+        } else {
+            Ok(previous)
+        }
+    }
+
     fn commit_locked(
         &self,
-        gen_lock: &mut u64,
+        gen_lock: &mut (u64, u64),
         document: AddressBookDocument,
+        kind: MutationKind,
     ) -> Arc<AddressBookSnapshot> {
-        *gen_lock = gen_lock.saturating_add(1);
-        let generation = *gen_lock;
+        gen_lock.0 = gen_lock.0.saturating_add(1);
+        if kind == MutationKind::Membership {
+            gen_lock.1 = gen_lock.1.saturating_add(1);
+            self.membership_gen.store(gen_lock.1, Ordering::Release);
+        }
+        let (generation, membership_gen) = *gen_lock;
         if let PersistenceBackend::File(worker) = &self.backend {
             worker.enqueue(Arc::new(document.clone()));
         }
         let next = Arc::new(AddressBookSnapshot {
             document,
             generation,
+            membership_gen,
         });
         self.current.store(Arc::clone(&next));
         let _ = self.watch_tx.send(Arc::clone(&next));
@@ -1039,6 +1157,29 @@ impl HyperliquidAddressBookStore {
         }
         next
     }
+}
+
+fn reorder_vec_item<T>(
+    items: &mut Vec<T>,
+    src_idx: usize,
+    anc_idx: usize,
+    placement: ReorderPlacement,
+) -> bool {
+    let raw_target = match placement {
+        ReorderPlacement::Before => anc_idx,
+        ReorderPlacement::After => anc_idx + 1,
+    };
+    let insert_idx = if src_idx < raw_target {
+        raw_target - 1
+    } else {
+        raw_target
+    };
+    if insert_idx == src_idx {
+        return false;
+    }
+    let item = items.remove(src_idx);
+    items.insert(insert_idx, item);
+    true
 }
 
 impl fmt::Debug for HyperliquidAddressBookStore {

@@ -9,17 +9,15 @@ use crate::{
     analytics::{
         CoinPnlAttribution, DailyPnlBucket, DrawdownPoint, ExposureRiskSummary, ExposureTileData,
     },
-    format::PRIVACY_MASK,
     scene::{
-        SceneScratch, build_coin_net_pnl_chart, build_compact_overview_curve,
-        build_daily_net_pnl_chart, build_drawdown_chart, build_equity_pnl_chart,
-        build_exposure_chart_data, build_hover_overlay, hit_test_bar_index, hit_test_coin_bar,
-        snap_hover_timestamp,
+        SceneScratch, build_coin_net_pnl_chart, build_daily_net_pnl_chart, build_drawdown_chart,
+        build_equity_pnl_chart, build_exposure_chart_data, build_hover_overlay, hit_test_bar_index,
+        hit_test_coin_bar, snap_hover_timestamp,
     },
 };
 
 #[test]
-fn all_four_charts_and_compact_curve_produce_real_axes_and_layers() {
+fn all_four_charts_produce_real_axes_and_layers() {
     let pal = TerminalPalette::resolve(MarketColorScheme::International);
     let mut scratch = SceneScratch::default();
     let series = vec![
@@ -34,7 +32,6 @@ fn all_four_charts_and_compact_curve_produce_real_axes_and_layers() {
         480.0,
         200.0,
         &pal,
-        false,
         false,
         UtcOffset::UTC,
         &mut scratch,
@@ -52,24 +49,6 @@ fn all_four_charts_and_compact_curve_produce_real_axes_and_layers() {
             .layers
             .iter()
             .any(|l| matches!(l, CanvasLayer::Polyline(_)))
-    );
-
-    let eq_priv = build_equity_pnl_chart(
-        &series,
-        480.0,
-        200.0,
-        &pal,
-        false,
-        true,
-        UtcOffset::UTC,
-        &mut scratch,
-    );
-    assert!(
-        eq_priv
-            .axes
-            .y_ticks
-            .iter()
-            .all(|t| t.label.as_str() == PRIVACY_MASK)
     );
 
     let dd_pts = vec![
@@ -111,9 +90,9 @@ fn all_four_charts_and_compact_curve_produce_real_axes_and_layers() {
             share_pct: 80.0,
         }],
     };
-    let exp = build_exposure_chart_data(&risk, true);
+    let exp = build_exposure_chart_data(&risk);
     assert_eq!(exp.treemap_items.len(), 1);
-    assert_eq!(exp.treemap_items[0].detail.as_str(), PRIVACY_MASK);
+    assert_eq!(exp.treemap_items[0].detail.as_str(), "$80.0K");
     assert!(exp.treemap_items[0].subtitle.contains('%'));
 
     let daily = vec![
@@ -134,15 +113,8 @@ fn all_four_charts_and_compact_curve_produce_real_axes_and_layers() {
             fill_count: 2,
         },
     ];
-    let d_chart = build_daily_net_pnl_chart(
-        &daily,
-        480.0,
-        200.0,
-        &pal,
-        false,
-        UtcOffset::UTC,
-        &mut scratch,
-    );
+    let d_chart =
+        build_daily_net_pnl_chart(&daily, 480.0, 200.0, &pal, UtcOffset::UTC, &mut scratch);
     assert!(
         d_chart
             .content
@@ -176,7 +148,7 @@ fn all_four_charts_and_compact_curve_produce_real_axes_and_layers() {
         },
     ];
     let (c_chart, hit_boxes) =
-        build_coin_net_pnl_chart(&coins, 12, 480.0, 200.0, &pal, false, &mut scratch);
+        build_coin_net_pnl_chart(&coins, 12, 480.0, 200.0, &pal, &mut scratch);
     assert_eq!(hit_boxes.len(), 2);
     assert_eq!(
         hit_test_coin_bar(&hit_boxes, (hit_boxes[1].x_min + hit_boxes[1].x_max) * 0.5),
@@ -186,17 +158,6 @@ fn all_four_charts_and_compact_curve_produce_real_axes_and_layers() {
         hit_test_bar_index(2, c_chart.plot, c_chart.plot.x + 10.0),
         Some(0)
     );
-
-    let compact = build_compact_overview_curve(
-        &series,
-        320.0,
-        110.0,
-        &pal,
-        false,
-        UtcOffset::UTC,
-        &mut scratch,
-    );
-    assert!(!compact.axes.y_ticks.is_empty());
 }
 
 #[test]
@@ -216,7 +177,6 @@ fn hover_timestamp_snap_and_overlay_work_in_log_n() {
         500.0,
         200.0,
         &pal,
-        false,
         false,
         UtcOffset::UTC,
         &mut scratch,

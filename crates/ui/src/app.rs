@@ -1746,6 +1746,14 @@ impl Window {
         }
         let changed = self.timeline.set_scalar(node, property, value);
         if changed {
+            if self.a11y.is_active()
+                && matches!(
+                    property,
+                    PropertyKind::TranslateX | PropertyKind::TranslateY
+                )
+            {
+                self.tree.mark_dirty(node, DirtyFlags::A11Y);
+            }
             self.motion_dirty = true;
             self.pacer.request_redraw();
         }
@@ -1959,6 +1967,7 @@ impl Window {
             &self.texts,
             &self.scroll,
             &self.interaction.focus,
+            &self.timeline,
         )
     }
     pub fn last_a11y_update_nodes(&self) -> usize {

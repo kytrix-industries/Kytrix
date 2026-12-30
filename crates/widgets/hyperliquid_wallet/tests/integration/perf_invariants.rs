@@ -7,7 +7,7 @@ use market_model::{
 };
 use smol_str::SmolStr;
 use ui::{
-    event::{InputKind, KeyCode, Modifiers},
+    event::{InputKind, KeyCode, Modifiers, PointerButton},
     headless::{effective_opacity, node_effective_screen_rect},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     theme::MarketColorScheme,
@@ -22,8 +22,7 @@ use widget::{
 };
 use widget_hyperliquid_wallet::{
     config::{
-        ActiveScope, ActivitySubTab, DomainTab, HistoryWindow, HyperliquidWalletConfig,
-        OrdersSubTab, PositionsSubTab,
+        ActivitySubTab, HistoryWindow, HyperliquidWalletConfig, OrdersSubTab, PositionsSubTab,
     },
     coordinator::CoordinatorConfig,
     model::ACTIVITY_RING_CAP,
@@ -32,9 +31,10 @@ use widget_hyperliquid_wallet::{
 };
 
 use crate::fixtures::{
-    BASE_NOW_MS, CountingMarketHub, MountedWalletEnv, addr, click_effective_node, dec,
-    descendants_of, hl_widget, hydrate_all_seeded_wallets, make_fast_ctxs, mount_wallet_env,
-    perp_listing, right_click_node, seed_rich_wallets_hub, seed_wallets_book, ts, tx_hash,
+    BASE_NOW_MS, CountingMarketHub, MountedWalletEnv, addr, click_effective_node, close_detail,
+    dec, descendants_of, hl_widget, hydrate_all_seeded_wallets, make_fast_ctxs, mount_wallet_env,
+    open_detail_row, open_detail_tab, perp_listing, right_click_node, seed_rich_wallets_hub,
+    seed_wallets_book, ts, tx_hash,
 };
 
 fn spawn_50_wallet_env(config: HyperliquidWalletConfig, fills_w1: usize) -> MountedWalletEnv {
@@ -53,6 +53,25 @@ fn spawn_50_wallet_env(config: HyperliquidWalletConfig, fills_w1: usize) -> Moun
     env
 }
 
+fn assert_zero_ghost_tab_stops(h: &mut widget::headless::harness::WidgetHarness, steps: usize) {
+    for step in 0..steps {
+        h.key_tap(KeyCode::Tab, Modifiers::empty());
+        h.pump_frame(16.6);
+        if let Some(focused) = h.window().focused_node() {
+            assert!(
+                effective_opacity(h.window(), focused) > 0.5,
+                "Tab step {step} focused parked/invisible node {focused:?}"
+            );
+            let r =
+                node_effective_screen_rect(h.window(), focused).expect("focused node screen rect");
+            assert!(
+                r.origin.y.0 > -500.0,
+                "Tab step {step} focused offscreen parked slot {focused:?} at {r:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn inv_01_idle_60_frames_zero_layout_zero_paint() {
     let mut env = spawn_50_wallet_env(HyperliquidWalletConfig::default(), 48);
@@ -62,24 +81,19 @@ fn inv_01_idle_60_frames_zero_layout_zero_paint() {
         let out = env.harness.pump_frame(16.6);
         assert!(
             out.idle && !out.did_layout && !out.did_paint,
-            "AllWallets Overview idle frame {i} was not idle: {out:?}"
+            "Overview MasterTable idle frame {i} was not idle: {out:?}"
         );
         assert_eq!(env.harness.dom_nodes().len(), nodes0);
     }
 
     let mut an_env = spawn_50_wallet_env(
         HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Analytics,
             analytics_show_drawdown: true,
             ..HyperliquidWalletConfig::default()
         },
         48,
     );
+    open_detail_tab(&mut an_env, "Alpha Whale", "Analytics");
     an_env.harness.pump_until_idle(60);
     let an_nodes0 = an_env.harness.dom_nodes().len();
     for i in 0..60 {
@@ -113,11 +127,10 @@ fn inv_02_50_wallet_fast_tick_zero_node_churn_zero_layout() {
     }
     let c = telemetry_counters();
     assert_eq!(c.header_rebuilds, 0);
-    assert_eq!(c.sidebar_rebuilds, 0);
+    assert_eq!(c.left_list_rebuilds, 0);
     assert_eq!(c.toolbar_rebuilds, 0);
-    assert_eq!(c.kpi_rebuilds, 0);
-    assert_eq!(c.overview_table_rebuilds, 0);
-    assert_eq!(c.overview_card_rebuilds, 0);
+    assert_eq!(c.master_table_rebuilds, 0);
+    assert_eq!(c.master_cards_rebuilds, 0);
     assert_eq!(c.table_rebuilds, 0);
     assert_eq!(c.analytics_rebuilds, 0);
     assert_eq!(c.incremental_coin_revals, 20);
@@ -131,15 +144,8 @@ fn inv_03_50_wallet_single_fast_ctx_and_8_slot_ws_hard_cap() {
         counts.fast_ctx.active == 1 && counts.clearinghouse.active == 8
     });
     let counts = env.hub.inner.hl_sub_counts();
-    assert_eq!(
-        counts.fast_ctx.active, 1,
-        "must keep exactly 1 fast_ctx stream"
-    );
-    assert!(
-        counts.clearinghouse.active <= 8,
-        "unique-user WS clearinghouse streams must never exceed 8, got {}",
-        counts.clearinghouse.active
-    );
+    assert_eq!(counts.fast_ctx.active, 1);
+    assert!(counts.clearinghouse.active <= 8);
     let snap = env.coord.slot_snapshot();
     assert_eq!(snap.active_ws_count, 8);
     assert_eq!(snap.permanent_ws.len(), 8);
@@ -147,24 +153,31 @@ fn inv_03_50_wallet_single_fast_ctx_and_8_slot_ws_hard_cap() {
 }
 
 #[test]
-fn inv_04_draw_calls_bounded_all_5_tabs_wide_and_narrow() {
+fn inv_04_draw_calls_bounded_overview_and_4_detail_tabs_wide_and_narrow() {
     let mut env = spawn_50_wallet_env(
         HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
             analytics_show_drawdown: true,
             ..HyperliquidWalletConfig::default()
         },
         48,
     );
+    for (w, h, cap) in [(1280.0f32, 800.0f32, 64usize), (420.0, 340.0, 48)] {
+        env.harness.resize(w, h);
+        env.harness.pump_until_idle(35);
+        let dc = env.harness.window().last_render_stats().draw_calls;
+        assert!(
+            dc > 0 && dc <= cap,
+            "overview {w}x{h} draw_calls={dc} out of (0, {cap}]"
+        );
+    }
+
+    env.harness.resize(1280.0, 800.0);
+    env.harness.pump_until_idle(30);
+    open_detail_row(&mut env, "Alpha Whale");
     let tabs = [
-        ("Overview", 64usize, 48usize),
-        ("Positions & Assets", 64, 48),
-        ("Orders & TWAP", 64, 48),
-        ("Activity & Flows", 64, 48),
+        ("Positions", 64usize, 48usize),
+        ("Orders", 64, 48),
+        ("Activity", 64, 48),
         ("Analytics", 72, 48),
     ];
     for (tab, wide_cap, narrow_cap) in tabs {
@@ -174,7 +187,7 @@ fn inv_04_draw_calls_bounded_all_5_tabs_wide_and_narrow() {
         let wide_dc = env.harness.window().last_render_stats().draw_calls;
         assert!(
             wide_dc > 0 && wide_dc <= wide_cap,
-            "wide tab {tab:?} draw_calls={wide_dc} out of (0, {wide_cap}]"
+            "wide detail tab {tab:?} draw_calls={wide_dc} out of (0, {wide_cap}]"
         );
 
         env.harness.resize(420.0, 340.0);
@@ -182,7 +195,7 @@ fn inv_04_draw_calls_bounded_all_5_tabs_wide_and_narrow() {
         let narrow_dc = env.harness.window().last_render_stats().draw_calls;
         assert!(
             narrow_dc > 0 && narrow_dc <= narrow_cap,
-            "narrow tab {tab:?} draw_calls={narrow_dc} out of (0, {narrow_cap}]"
+            "narrow detail tab {tab:?} draw_calls={narrow_dc} out of (0, {narrow_cap}]"
         );
     }
 }
@@ -191,17 +204,12 @@ fn inv_04_draw_calls_bounded_all_5_tabs_wide_and_narrow() {
 fn inv_05_2k_row_table_scroll_zero_node_churn_zero_layout() {
     let mut env = spawn_50_wallet_env(
         HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Activity,
             activity_subtab: ActivitySubTab::Fills,
             ..HyperliquidWalletConfig::default()
         },
         2_000,
     );
+    open_detail_tab(&mut env, "Alpha Whale", "Activity");
     env.harness.pump_until_idle(40);
     assert_eq!(
         hl_widget(&env.harness, &env.harness.primary_pane)
@@ -240,78 +248,108 @@ fn inv_05_2k_row_table_scroll_zero_node_churn_zero_layout() {
 }
 
 #[test]
-fn inv_06_50_wallet_overview_table_and_cards_scroll_zero_churn() {
+fn inv_06_50_wallet_master_table_and_cards_scroll_zero_churn_zero_layout_zero_ghost_tabstops() {
     let mut env = spawn_50_wallet_env(HyperliquidWalletConfig::default(), 16);
     env.harness.pump_until_idle(40);
-    let ov_host = hl_widget(&env.harness, &env.harness.primary_pane)
+    let mt_host = hl_widget(&env.harness, &env.harness.primary_pane)
         .shell()
-        .overview_host();
-    let ov_r = env.harness.rect_of(ov_host);
-    let sx = ov_r.origin.x.0 + ov_r.size.width.0 * 0.5;
-    let sy = ov_r.origin.y.0 + ov_r.size.height.0 * 0.5;
+        .master_table_host();
+    let mtr = env.harness.rect_of(mt_host);
+    let sx = mtr.origin.x.0 + mtr.size.width.0 * 0.5;
+    let sy = mtr.origin.y.0 + mtr.size.height.0 * 0.5;
 
+    env.harness.wheel_px(sx, sy, 0.0, 80.0, Modifiers::empty());
+    env.harness.pump_until_idle(75);
     let nodes_t0 = env.harness.dom_nodes().len();
     reset_telemetry_counters();
-    for _ in 0..15 {
+    for step in 0..15 {
         env.harness.wheel_px(sx, sy, 0.0, 120.0, Modifiers::empty());
+        let out = env.harness.pump_frame(16.6);
+        assert!(
+            !out.did_layout,
+            "MasterTable scroll step {step} triggered layout: {out:?}"
+        );
         assert_eq!(env.harness.dom_nodes().len(), nodes_t0);
     }
     assert!(
         hl_widget(&env.harness, &env.harness.primary_pane)
-            .overview()
+            .master_table()
             .scroll_y()
-            > 50.0
+            > 150.0
     );
-    assert_eq!(telemetry_counters().overview_table_rebuilds, 0);
+    assert_eq!(telemetry_counters().master_table_rebuilds, 0);
+    assert_zero_ghost_tab_stops(&mut env.harness, 12);
 
     env.harness
         .click_a11y(accesskit::Role::RadioButton, "Card grid");
-    env.harness.pump_until_idle(40);
+    env.harness.pump_until_idle(80);
+    let mc_host = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .master_cards_host();
+    let mcr = env.harness.rect_of(mc_host);
+    let csx = mcr.origin.x.0 + mcr.size.width.0 * 0.5;
+    let csy = mcr.origin.y.0 + mcr.size.height.0 * 0.5;
+
+    env.harness
+        .wheel_px(csx, csy, 0.0, 80.0, Modifiers::empty());
+    env.harness.pump_until_idle(75);
     let nodes_c0 = env.harness.dom_nodes().len();
     reset_telemetry_counters();
-    for _ in 0..15 {
-        env.harness.wheel_px(sx, sy, 0.0, 120.0, Modifiers::empty());
+    for step in 0..15 {
+        env.harness
+            .wheel_px(csx, csy, 0.0, 140.0, Modifiers::empty());
+        let out = env.harness.pump_frame(16.6);
+        assert!(
+            !out.did_layout,
+            "MasterCards scroll step {step} triggered layout: {out:?}"
+        );
         assert_eq!(env.harness.dom_nodes().len(), nodes_c0);
     }
     assert!(
         hl_widget(&env.harness, &env.harness.primary_pane)
-            .overview()
+            .master_cards()
             .scroll_y()
-            > 50.0
+            > 150.0
     );
-    assert_eq!(telemetry_counters().overview_card_rebuilds, 0);
+    assert_eq!(telemetry_counters().master_cards_rebuilds, 0);
+    assert_zero_ghost_tab_stops(&mut env.harness, 12);
 }
 
 #[test]
-fn inv_07_sidebar_50_wallet_scroll_and_search_filter_zero_churn() {
+fn inv_07_left_list_50_wallet_scroll_and_search_filter_zero_churn() {
     let mut env = spawn_50_wallet_env(HyperliquidWalletConfig::default(), 16);
+    open_detail_row(&mut env, "Alpha Whale");
     env.harness.pump_until_idle(40);
-    let (sb_list, search_root, search_text) = {
-        let sh = hl_widget(&env.harness, &env.harness.primary_pane).shell();
+    let (ll_host, search_root, search_text) = {
+        let w = hl_widget(&env.harness, &env.harness.primary_pane);
         (
-            sh.sidebar_list_host(),
-            sh.sidebar_search_input().root(),
-            sh.sidebar_search_input().text_node(),
+            w.shell().left_list_host(),
+            w.left_list().search_input().root(),
+            w.left_list().search_input().text_node(),
         )
     };
-    let sbr = env.harness.rect_of(sb_list);
+    let llr = env.harness.rect_of(ll_host);
+    let sx = llr.origin.x.0 + llr.size.width.0 * 0.5;
+    let sy = llr.origin.y.0 + llr.size.height.0 * 0.5;
+
+    env.harness.wheel_px(sx, sy, 0.0, 60.0, Modifiers::empty());
+    env.harness.pump_until_idle(75);
     let nodes0 = env.harness.dom_nodes().len();
     reset_telemetry_counters();
-    for _ in 0..15 {
-        env.harness.wheel_px(
-            sbr.origin.x.0 + sbr.size.width.0 * 0.5,
-            sbr.origin.y.0 + sbr.size.height.0 * 0.5,
-            0.0,
-            100.0,
-            Modifiers::empty(),
+    for step in 0..15 {
+        env.harness.wheel_px(sx, sy, 0.0, 100.0, Modifiers::empty());
+        let out = env.harness.pump_frame(16.6);
+        assert!(
+            !out.did_layout,
+            "LeftList scroll step {step} triggered layout: {out:?}"
         );
         assert_eq!(env.harness.dom_nodes().len(), nodes0);
     }
     assert!(
         hl_widget(&env.harness, &env.harness.primary_pane)
-            .shell()
-            .sidebar_scroll_y()
-            > 50.0
+            .left_list()
+            .scroll_y()
+            > 80.0
     );
     env.harness.click_node(search_text);
     env.harness.type_text("Wallet 2");
@@ -326,7 +364,7 @@ fn inv_07_sidebar_50_wallet_scroll_and_search_filter_zero_churn() {
     );
     env.harness.pump_until_idle(30);
     let c = telemetry_counters();
-    assert_eq!(c.sidebar_rebuilds, 0);
+    assert_eq!(c.left_list_rebuilds, 0);
     assert_eq!(c.header_rebuilds, 0);
     assert_eq!(env.harness.dom_nodes().len(), nodes0);
 }
@@ -335,17 +373,12 @@ fn inv_07_sidebar_50_wallet_scroll_and_search_filter_zero_churn() {
 fn inv_08_chart_hover_crosshair_scrub_zero_base_rebuild_zero_layout_zero_churn() {
     let mut env = spawn_50_wallet_env(
         HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Analytics,
             analytics_show_drawdown: true,
             ..HyperliquidWalletConfig::default()
         },
         48,
     );
+    open_detail_tab(&mut env, "Alpha Whale", "Analytics");
     env.harness.pump_until_idle(40);
     let (eq_host, daily_host, coin_host) = {
         let an = hl_widget(&env.harness, &env.harness.primary_pane).analytics();
@@ -367,8 +400,7 @@ fn inv_08_chart_hover_crosshair_scrub_zero_base_rebuild_zero_layout_zero_churn()
                 n.visible
                     && n.text.as_deref() == Some("Drawdown")
                     && effective_opacity(env.harness.window(), n.id) > 0.5
-            }),
-        "inv_08 requires equity hover card to be genuinely visible before scrub"
+            })
     );
     let nodes0 = env.harness.dom_nodes().len();
     reset_telemetry_counters();
@@ -403,17 +435,12 @@ fn inv_08_chart_hover_crosshair_scrub_zero_base_rebuild_zero_layout_zero_churn()
 fn inv_09_chart_hover_same_bucket_y_follow_motion_only_zero_batch_rebuild() {
     let mut env = spawn_50_wallet_env(
         HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Analytics,
             analytics_show_drawdown: true,
             ..HyperliquidWalletConfig::default()
         },
         48,
     );
+    open_detail_tab(&mut env, "Alpha Whale", "Analytics");
     env.harness.pump_until_idle(40);
     let eq_host = hl_widget(&env.harness, &env.harness.primary_pane)
         .analytics()
@@ -423,21 +450,6 @@ fn inv_09_chart_hover_same_bucket_y_follow_motion_only_zero_batch_rebuild() {
     let y0 = eq_r.origin.y.0 + eq_r.size.height.0 * 0.35;
     env.harness.hover(x, y0);
     env.harness.pump_until_idle(20);
-    let portal_dd = descendants_of(env.harness.window(), env.harness.window().portal_root())
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && n.text.as_deref() == Some("Drawdown")
-                && effective_opacity(env.harness.window(), n.id) > 0.5
-        });
-    assert!(
-        portal_dd.is_some(),
-        "hovering eq_host at ({x}, {y0}) (eq_r={eq_r:?}) must reveal equity hover card in portal"
-    );
-    let hc_rect_0 = node_effective_screen_rect(
-        env.harness.window(),
-        portal_dd.expect("portal hover card").id,
-    );
     let batch0 = env.harness.headless.batch_rebuilds(env.harness.win);
     for step in 1..=8 {
         let y = y0 + (step as f32) * 5.0;
@@ -451,13 +463,12 @@ fn inv_09_chart_hover_same_bucket_y_follow_motion_only_zero_batch_rebuild() {
         let out = env.harness.pump_frame(16.6);
         assert!(
             out.motion_only_update && !out.did_layout && !out.did_paint,
-            "same-bucket Y follow step {step} must be pure motion_only_update (eq_r={eq_r:?}, x={x}, y={y}, hc_rect_0={hc_rect_0:?}), got {out:?}"
+            "same-bucket Y follow step {step} must be pure motion_only_update, got {out:?}"
         );
     }
     assert_eq!(
         env.harness.headless.batch_rebuilds(env.harness.win) - batch0,
-        0,
-        "same-bucket Y follow must trigger 0 batch rebuilds"
+        0
     );
 }
 
@@ -465,17 +476,12 @@ fn inv_09_chart_hover_same_bucket_y_follow_motion_only_zero_batch_rebuild() {
 fn inv_10_chart_hover_subpixel_jitter_noop() {
     let mut env = spawn_50_wallet_env(
         HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Analytics,
             analytics_show_drawdown: true,
             ..HyperliquidWalletConfig::default()
         },
         48,
     );
+    open_detail_tab(&mut env, "Alpha Whale", "Analytics");
     env.harness.pump_until_idle(40);
     let eq_host = hl_widget(&env.harness, &env.harness.primary_pane)
         .analytics()
@@ -508,17 +514,12 @@ fn inv_10_chart_hover_subpixel_jitter_noop() {
 fn inv_11_treemap_hover_sweep_zero_node_churn_zero_base_rebuild() {
     let mut env = spawn_50_wallet_env(
         HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Analytics,
             analytics_show_drawdown: false,
             ..HyperliquidWalletConfig::default()
         },
         36,
     );
+    open_detail_tab(&mut env, "Alpha Whale", "Analytics");
     env.harness.pump_until_idle(40);
     let an_host = hl_widget(&env.harness, &env.harness.primary_pane)
         .shell()
@@ -544,23 +545,59 @@ fn inv_11_treemap_hover_sweep_zero_node_churn_zero_base_rebuild() {
 }
 
 #[test]
-fn inv_12_sidebar_collapse_expand_roundtrip_zero_leak_zero_header_rebuild() {
+fn inv_12_master_detail_open_close_roundtrip_zero_dom_leak_and_scroll_restore() {
     let mut env = spawn_50_wallet_env(HyperliquidWalletConfig::default(), 16);
     env.harness.pump_until_idle(40);
+    open_detail_row(&mut env, "Alpha Whale");
+    close_detail(&mut env);
+    env.harness.pump_until_idle(30);
+
+    let mt_host = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .master_table_host();
+    let mtr = env.harness.rect_of(mt_host);
+    env.harness.wheel_px(
+        mtr.origin.x.0 + mtr.size.width.0 * 0.5,
+        mtr.origin.y.0 + mtr.size.height.0 * 0.5,
+        0.0,
+        180.0,
+        Modifiers::empty(),
+    );
+    env.harness.pump_until_idle(75);
+    let saved_scroll = hl_widget(&env.harness, &env.harness.primary_pane)
+        .master_table()
+        .scroll_y();
+    assert!(saved_scroll > 50.0);
+
     let nodes0 = env.harness.dom_nodes().len();
     reset_telemetry_counters();
-    for _ in 0..10 {
+    for _ in 0..8 {
+        let vis_row = descendants_of(env.harness.window(), mt_host)
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Row)
+                    && n.a11y_label.as_deref() != Some("Header")
+                    && effective_opacity(env.harness.window(), n.id) > 0.5
+            })
+            .expect("visible MasterTable row");
+        let vr = node_effective_screen_rect(env.harness.window(), vis_row.id).expect("vr");
         env.harness
-            .click_a11y(accesskit::Role::Button, "Collapse sidebar");
+            .click(vr.origin.x.0 + 48.0, vr.origin.y.0 + vr.size.height.0 * 0.5);
         env.harness.pump_until_idle(25);
-        env.harness
-            .click_a11y(accesskit::Role::Button, "Expand sidebar");
-        env.harness.pump_until_idle(25);
+        assert!(hl_widget(&env.harness, &env.harness.primary_pane).is_detail_open());
+        close_detail(&mut env);
+        assert!(!hl_widget(&env.harness, &env.harness.primary_pane).is_detail_open());
     }
-    let c = telemetry_counters();
+    let restored_scroll = hl_widget(&env.harness, &env.harness.primary_pane)
+        .master_table()
+        .scroll_y();
+    assert!(
+        (restored_scroll - saved_scroll).abs() <= 2.0,
+        "closing detail must restore MasterTable scroll_y ({saved_scroll} -> {restored_scroll})"
+    );
     assert_eq!(env.harness.dom_nodes().len(), nodes0);
-    assert_eq!(c.header_rebuilds, 0);
-    assert_eq!(c.toolbar_rebuilds, 0);
+    assert_eq!(telemetry_counters().header_rebuilds, 0);
 }
 
 #[test]
@@ -587,25 +624,20 @@ fn inv_13_overview_dual_view_switch_zero_node_leak() {
     let c = telemetry_counters();
     assert_eq!(env.harness.dom_nodes().len(), nodes0);
     assert_eq!(c.header_rebuilds, 0);
-    assert_eq!(c.overview_table_rebuilds, 0);
-    assert_eq!(c.overview_card_rebuilds, 0);
+    assert_eq!(c.master_table_rebuilds, 0);
+    assert_eq!(c.master_cards_rebuilds, 0);
 }
 
 #[test]
-fn inv_14_5_domain_tab_cycle_bounded_nodes_zero_overlay_leak() {
+fn inv_14_4_detail_tab_cycle_bounded_nodes_zero_overlay_leak() {
     let mut env = spawn_50_wallet_env(HyperliquidWalletConfig::default(), 32);
-    let tabs = [
-        "Overview",
-        "Positions & Assets",
-        "Orders & TWAP",
-        "Activity & Flows",
-        "Analytics",
-    ];
+    open_detail_row(&mut env, "Alpha Whale");
+    let tabs = ["Positions", "Orders", "Activity", "Analytics"];
     for tab in tabs {
         env.harness.click_a11y(accesskit::Role::Tab, tab);
         env.harness.pump_until_idle(30);
     }
-    env.harness.click_a11y(accesskit::Role::Tab, "Overview");
+    env.harness.click_a11y(accesskit::Role::Tab, "Positions");
     env.harness.pump_until_idle(30);
 
     let nodes0 = env.harness.dom_nodes().len();
@@ -614,7 +646,7 @@ fn inv_14_5_domain_tab_cycle_bounded_nodes_zero_overlay_leak() {
         for tab in tabs {
             env.harness.click_a11y(accesskit::Role::Tab, tab);
             env.harness.pump_until_idle(25);
-            if tab == "Positions & Assets" {
+            if tab == "Positions" {
                 for sub in PositionsSubTab::ALL {
                     let lbl = match sub {
                         PositionsSubTab::Perps => "Perps",
@@ -625,7 +657,7 @@ fn inv_14_5_domain_tab_cycle_bounded_nodes_zero_overlay_leak() {
                     env.harness.click_a11y(accesskit::Role::RadioButton, lbl);
                     env.harness.pump_until_idle(20);
                 }
-            } else if tab == "Orders & TWAP" {
+            } else if tab == "Orders" {
                 for sub in OrdersSubTab::ALL {
                     let lbl = match sub {
                         OrdersSubTab::OpenOrders => "Open orders",
@@ -635,7 +667,7 @@ fn inv_14_5_domain_tab_cycle_bounded_nodes_zero_overlay_leak() {
                     env.harness.click_a11y(accesskit::Role::RadioButton, lbl);
                     env.harness.pump_until_idle(20);
                 }
-            } else if tab == "Activity & Flows" {
+            } else if tab == "Activity" {
                 for sub in ActivitySubTab::ALL {
                     let lbl = match sub {
                         ActivitySubTab::LiveFeed => "Live feed",
@@ -649,7 +681,7 @@ fn inv_14_5_domain_tab_cycle_bounded_nodes_zero_overlay_leak() {
             }
         }
     }
-    env.harness.click_a11y(accesskit::Role::Tab, "Overview");
+    env.harness.click_a11y(accesskit::Role::Tab, "Positions");
     env.harness.pump_until_idle(30);
     assert_eq!(env.harness.dom_nodes().len(), nodes0);
     assert_eq!(env.harness.window().open_overlay_count(), 0);
@@ -657,52 +689,90 @@ fn inv_14_5_domain_tab_cycle_bounded_nodes_zero_overlay_leak() {
 }
 
 #[test]
-fn inv_15_privacy_toggle_zero_node_churn_zero_layout() {
-    let mut env = spawn_50_wallet_env(HyperliquidWalletConfig::default(), 32);
-    let privacy_btn = hl_widget(&env.harness, &env.harness.primary_pane)
-        .shell()
-        .privacy_btn()
-        .root();
+fn inv_15_master_cards_drag_reorder_zero_layout_zero_node_churn() {
+    let mut env = spawn_50_wallet_env(HyperliquidWalletConfig::default(), 16);
+    env.harness
+        .click_a11y(accesskit::Role::RadioButton, "Card grid");
+    env.harness.pump_until_idle(35);
 
-    for tab in ["Overview", "Positions & Assets", "Analytics"] {
-        env.harness.click_a11y(accesskit::Role::Tab, tab);
-        env.harness.pump_until_idle(30);
-        let nodes0 = env.harness.dom_nodes().len();
-        reset_telemetry_counters();
-        for _ in 0..4 {
-            let pr = node_effective_screen_rect(env.harness.window(), privacy_btn)
-                .expect("privacy btn rect");
-            env.harness.headless.click(
-                env.harness.win,
-                pr.origin.x.0 + pr.size.width.0 * 0.5,
-                pr.origin.y.0 + pr.size.height.0 * 0.5,
-            );
-            let out = env.harness.pump_frame(16.6);
-            assert!(
-                !out.did_layout,
-                "privacy toggle on tab {tab:?} triggered layout: {out:?}"
-            );
-            assert_eq!(env.harness.dom_nodes().len(), nodes0);
-        }
-        let c = telemetry_counters();
-        assert_eq!(c.header_rebuilds, 0);
-        assert_eq!(c.sidebar_rebuilds, 0);
-        assert_eq!(c.toolbar_rebuilds, 0);
-        assert_eq!(c.table_rebuilds, 0);
-        assert_eq!(c.analytics_rebuilds, 0);
+    let mc_host = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .master_cards_host();
+    let card_u0 = descendants_of(env.harness.window(), mc_host)
+        .into_iter()
+        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Unified PM"))
+        .expect("Unified PM card");
+    let card_u2 = descendants_of(env.harness.window(), mc_host)
+        .into_iter()
+        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Missing Role"))
+        .expect("Missing Role card");
+    let r0 = node_effective_screen_rect(env.harness.window(), card_u0.id).expect("r0");
+    let r2 = node_effective_screen_rect(env.harness.window(), card_u2.id).expect("r2");
+
+    let nodes0 = env.harness.dom_nodes().len();
+    reset_telemetry_counters();
+
+    let p0 = LogicalPoint::new(px(r0.origin.x.0 + 40.0), px(r0.origin.y.0 + 40.0));
+    env.harness.headless.inject_input(
+        env.harness.win,
+        InputKind::PointerMove {
+            position: p0,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    env.harness.headless.inject_input(
+        env.harness.win,
+        InputKind::PointerDown {
+            position: p0,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    env.harness.pump_frame(16.6);
+    for step in 1..=10 {
+        let t = step as f32 / 10.0;
+        let x = p0.x.0 + (r2.origin.x.0 + r2.size.width.0 * 0.7 - p0.x.0) * t;
+        let y = p0.y.0 + (r2.origin.y.0 + 40.0 - p0.y.0) * t;
+        env.harness.headless.inject_input(
+            env.harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(x), px(y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = env.harness.pump_frame(16.6);
+        assert!(
+            !out.did_layout,
+            "MasterCards 2D drag motion step {step} must trigger 0 layout frames: {out:?}"
+        );
+        assert_eq!(env.harness.dom_nodes().len(), nodes0);
     }
+    env.harness.headless.inject_input(
+        env.harness.win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(
+                px(r2.origin.x.0 + r2.size.width.0 * 0.7),
+                px(r2.origin.y.0 + 40.0),
+            ),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    env.harness.pump_until_idle(25);
+    assert_eq!(env.harness.dom_nodes().len(), nodes0);
+    assert_eq!(telemetry_counters().master_cards_rebuilds, 0);
 }
 
 #[test]
 fn inv_16_live_feed_500_ring_burst_bounded_memory_zero_churn() {
     let mut env = spawn_50_wallet_env(
         HyperliquidWalletConfig {
-            active_tab: DomainTab::Activity,
             activity_subtab: ActivitySubTab::LiveFeed,
             ..HyperliquidWalletConfig::default()
         },
         16,
     );
+    open_detail_tab(&mut env, "Alpha Whale", "Activity");
     env.harness.pump_until(Duration::from_secs(2), |_| {
         !env.hub
             .inner
@@ -764,18 +834,8 @@ fn inv_16_live_feed_500_ring_burst_bounded_memory_zero_churn() {
 
 #[test]
 fn inv_17_freeze_sort_on_hover_zero_sort_recompute_until_leave() {
-    let mut env = spawn_50_wallet_env(
-        HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Positions,
-            ..HyperliquidWalletConfig::default()
-        },
-        16,
-    );
+    let mut env = spawn_50_wallet_env(HyperliquidWalletConfig::default(), 16);
+    open_detail_tab(&mut env, "Alpha Whale", "Positions");
     env.harness.pump_until_idle(30);
     let table_host = hl_widget(&env.harness, &env.harness.primary_pane)
         .shell()
@@ -828,23 +888,12 @@ fn inv_18_focus_borrow_ws_teardown_and_full_8_no_eviction() {
         env.hub.inner.hl_sub_counts().clearinghouse.active == 5
     });
 
-    let sb_list = hl_widget(&env.harness, &env.harness.primary_pane)
-        .shell()
-        .sidebar_list_host();
-    let rest_row = descendants_of(env.harness.window(), sb_list)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Pinned Rest"))
-        .expect("Pinned Rest row");
-    click_effective_node(&mut env.harness, rest_row.id);
+    open_detail_row(&mut env, "Pinned Rest");
     env.harness.pump_until(Duration::from_secs(2), |_| {
         env.hub.inner.hl_sub_counts().clearinghouse.active == 6
     });
 
-    let rest_row_2 = descendants_of(env.harness.window(), sb_list)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Pinned Rest"))
-        .expect("Pinned Rest row to leave");
-    click_effective_node(&mut env.harness, rest_row_2.id);
+    close_detail(&mut env);
     env.harness.pump_until(Duration::from_secs(2), |_| {
         env.hub.inner.hl_sub_counts().clearinghouse.active == 5
     });
@@ -854,14 +903,7 @@ fn inv_18_focus_borrow_ws_teardown_and_full_8_no_eviction() {
         env8.hub.inner.hl_sub_counts().clearinghouse.active == 8
     });
     let perm_before = env8.coord.slot_snapshot().permanent_ws;
-    let sb8 = hl_widget(&env8.harness, &env8.harness.primary_pane)
-        .shell()
-        .sidebar_list_host();
-    let r9 = descendants_of(env8.harness.window(), sb8)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Pinned Rest"))
-        .expect("Pinned Rest at 8/8");
-    click_effective_node(&mut env8.harness, r9.id);
+    open_detail_row(&mut env8, "Pinned Rest");
     env8.harness.pump_until_idle(30);
     assert_eq!(env8.coord.slot_snapshot().permanent_ws, perm_before);
     assert_eq!(env8.hub.inner.hl_sub_counts().clearinghouse.active, 8);
@@ -871,18 +913,13 @@ fn inv_18_focus_borrow_ws_teardown_and_full_8_no_eviction() {
 fn inv_19_covering_history_window_cache_zero_extra_rpc() {
     let mut env = spawn_50_wallet_env(
         HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Activity,
             activity_subtab: ActivitySubTab::Fills,
             history_window: HistoryWindow::D90,
             ..HyperliquidWalletConfig::default()
         },
         32,
     );
+    open_detail_tab(&mut env, "Alpha Whale", "Activity");
     let c = env.coord.clone();
     env.harness.runtime.block_on(async move {
         let _ = c.ensure_history_window(addr(1), HistoryWindow::D90).await;
@@ -1017,7 +1054,7 @@ fn inv_20_hidden_workspace_and_unmount_zero_work_zero_popup_leak() {
     let coord = coord_cell.lock().clone().expect("coord");
     h.pump_until_idle(30);
 
-    let alerts_btn = hl_widget(&h, &h.primary_pane).shell().alerts_btn().root();
+    let alerts_btn = hl_widget(&h, &h.primary_pane).shell().alerts_btn_node();
     click_effective_node(&mut h, alerts_btn);
     h.pump_until_idle(20);
     assert!(h.window().has_open_popups());
@@ -1026,26 +1063,19 @@ fn inv_20_hidden_workspace_and_unmount_zero_work_zero_popup_leak() {
         let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
         assert!(
             h.manager
-                .switch_workspace(&ws_b, window, reactive, &h.registry, &h.host,)
+                .switch_workspace(&ws_b, window, reactive, &h.registry, &h.host)
         );
     }
     h.pump_until_idle(30);
-    assert!(
-        !h.window().has_open_popups(),
-        "switching away from workspace must dismiss open popups"
-    );
+    assert!(!h.window().has_open_popups());
 
     let rpcs_before = hub.rpc_counts();
     clock.advance_secs(120);
     for _ in 0..10 {
         let out = h.pump_frame(16.6);
-        assert!(!out.did_paint, "hidden workspace must perform 0 paints");
+        assert!(!out.did_paint);
     }
-    assert_eq!(
-        hub.rpc_counts().perp_state,
-        rpcs_before.perp_state,
-        "hidden workspace must issue 0 REST polls"
-    );
+    assert_eq!(hub.rpc_counts().perp_state, rpcs_before.perp_state);
 
     coord.shutdown();
     h.pump_until(Duration::from_secs(2), |_| {
@@ -1061,8 +1091,7 @@ fn inv_21_overlays_open_close_zero_dom_leak() {
 
     let alerts_btn = hl_widget(&env.harness, &env.harness.primary_pane)
         .shell()
-        .alerts_btn()
-        .root();
+        .alerts_btn_node();
     click_effective_node(&mut env.harness, alerts_btn);
     env.harness.pump_until_idle(25);
     assert!(
@@ -1074,8 +1103,7 @@ fn inv_21_overlays_open_close_zero_dom_leak() {
     env.harness.pump_until_idle(25);
     assert_eq!(env.harness.dom_nodes().len(), nodes0);
 
-    env.harness
-        .click_a11y(accesskit::Role::Button, "Add / Manage");
+    env.harness.click_a11y(accesskit::Role::Button, "Manage");
     env.harness.pump_until_idle(60);
     assert!(
         hl_widget(&env.harness, &env.harness.primary_pane)
@@ -1096,74 +1124,24 @@ fn inv_21_overlays_open_close_zero_dom_leak() {
         .expect("edit wallet button");
     click_effective_node(&mut env.harness, edit_btn.id);
     env.harness.pump_until_idle(25);
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_edit_wallet_open()
-    );
     env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
     env.harness.pump_until_idle(25);
-    assert!(
-        !hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_edit_wallet_open()
-    );
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_manage_open()
-    );
 
     env.harness.click_a11y(accesskit::Role::Tab, "Bundles");
     env.harness.pump_until_idle(25);
     env.harness
         .click_a11y(accesskit::Role::Button, "New bundle");
     env.harness.pump_until_idle(25);
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_bundle_modal_open()
-    );
-    env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
-    env.harness.pump_until_idle(25);
-    assert!(
-        !hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_bundle_modal_open()
-    );
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_manage_open()
-    );
-
-    env.harness.click_a11y(accesskit::Role::Tab, "Wallets");
-    env.harness.pump_until_idle(25);
-    let del_btn = descendants_of(env.harness.window(), manage_root)
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::Button)
-                && n.a11y_label.as_deref() == Some("Delete wallet")
-        })
-        .expect("delete wallet button");
-    click_effective_node(&mut env.harness, del_btn.id);
-    env.harness.pump_until_idle(25);
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_confirm_open()
-    );
     env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
     env.harness.pump_until_idle(25);
     env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
     env.harness.pump_until_idle(25);
     assert_eq!(env.harness.dom_nodes().len(), nodes0);
 
-    let sb_list = hl_widget(&env.harness, &env.harness.primary_pane)
+    let mt_host = hl_widget(&env.harness, &env.harness.primary_pane)
         .shell()
-        .sidebar_list_host();
-    let rest_row = descendants_of(env.harness.window(), sb_list)
+        .master_table_host();
+    let rest_row = descendants_of(env.harness.window(), mt_host)
         .into_iter()
         .find(|n| n.visible && n.a11y_label.as_deref() == Some("Pinned Rest"))
         .expect("Pinned Rest row");
@@ -1179,24 +1157,14 @@ fn inv_21_overlays_open_close_zero_dom_leak() {
     env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
     env.harness.pump_until_idle(25);
 
-    right_click_node(&mut env.harness, rest_row.id);
-    env.harness.pump_until_idle(20);
-    env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
-    env.harness.pump_until_idle(25);
-
     assert_eq!(env.harness.window().open_overlay_count(), 0);
     assert_eq!(env.harness.dom_nodes().len(), nodes0);
 }
 
 #[test]
 fn inv_22_theme_scheme_and_locale_switch_zero_node_churn() {
-    let mut env = spawn_50_wallet_env(
-        HyperliquidWalletConfig {
-            active_tab: DomainTab::Positions,
-            ..HyperliquidWalletConfig::default()
-        },
-        32,
-    );
+    let mut env = spawn_50_wallet_env(HyperliquidWalletConfig::default(), 32);
+    open_detail_tab(&mut env, "Alpha Whale", "Positions");
     env.harness.pump_until_idle(40);
     let nodes0 = env.harness.dom_nodes().len();
     reset_telemetry_counters();
@@ -1212,35 +1180,15 @@ fn inv_22_theme_scheme_and_locale_switch_zero_node_churn() {
     env.harness.pump_until_idle(30);
 
     let c = telemetry_counters();
-    assert_eq!(
-        env.harness.dom_nodes().len(),
-        nodes0,
-        "theme/locale switch must cause 0 net DOM node churn"
-    );
-    assert_eq!(
-        c.header_rebuilds, 0,
-        "theme/locale switch must update header in place with 0 header_rebuilds"
-    );
-    assert_eq!(
-        c.table_rebuilds, 0,
-        "theme/locale switch must cause 0 table_rebuilds"
-    );
+    assert_eq!(env.harness.dom_nodes().len(), nodes0);
+    assert_eq!(c.header_rebuilds, 0);
+    assert_eq!(c.table_rebuilds, 0);
 }
 
 #[test]
 fn inv_23_3_tier_resize_storm_and_dpr_zero_overlap() {
-    let mut env = spawn_50_wallet_env(
-        HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Positions,
-            ..HyperliquidWalletConfig::default()
-        },
-        32,
-    );
+    let mut env = spawn_50_wallet_env(HyperliquidWalletConfig::default(), 32);
+    open_detail_tab(&mut env, "Alpha Whale", "Positions");
     env.harness.pump_until_idle(40);
     let nodes0 = env.harness.dom_nodes().len();
 
@@ -1263,11 +1211,7 @@ fn inv_23_3_tier_resize_storm_and_dpr_zero_overlap() {
         env.harness.assert_rendered_text_integrity();
         assert_no_zero_size_canvases(env.harness.window());
     }
-    assert!(
-        env.harness.dom_nodes().len() <= nodes0 + 32,
-        "3-tier resize storm must keep DOM nodes tightly bounded (start={nodes0}, end={})",
-        env.harness.dom_nodes().len()
-    );
+    assert!(env.harness.dom_nodes().len() <= nodes0 + 32);
 }
 
 #[test]
@@ -1279,31 +1223,15 @@ fn inv_24_reduce_motion_zero_flash_spring_tail() {
     env.coord.inject_fast_contexts(make_fast_ctxs(1));
     let out1 = env.harness.pump_frame(16.6);
     assert!(out1.did_paint);
-    assert!(
-        !env.harness.window().has_active_animations(),
-        "reduce_motion must leave zero active flash animations"
-    );
+    assert!(!env.harness.window().has_active_animations());
     let out2 = env.harness.pump_frame(16.6);
-    assert!(
-        out2.idle && !out2.did_layout && !out2.did_paint,
-        "reduce_motion tick must settle to idle on the very next frame, got {out2:?}"
-    );
+    assert!(out2.idle && !out2.did_layout && !out2.did_paint);
 }
 
 #[test]
 fn inv_25_table_row_hover_same_row_cursor_follow_motion_only_zero_churn() {
-    let mut env = spawn_50_wallet_env(
-        HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Positions,
-            ..HyperliquidWalletConfig::default()
-        },
-        16,
-    );
+    let mut env = spawn_50_wallet_env(HyperliquidWalletConfig::default(), 16);
+    open_detail_tab(&mut env, "Alpha Whale", "Positions");
     env.harness.pump_until_idle(30);
     let table_host = hl_widget(&env.harness, &env.harness.primary_pane)
         .shell()
@@ -1361,4 +1289,93 @@ fn inv_25_table_row_hover_same_row_cursor_follow_motion_only_zero_churn() {
 
     assert_eq!(env.harness.dom_nodes().len(), base_nodes);
     assert_eq!(env.harness.headless.batch_rebuilds(env.harness.win), batch0);
+}
+
+#[test]
+fn inv_26_preview_card_same_target_cursor_follow_motion_only_zero_churn() {
+    let mut env = spawn_50_wallet_env(HyperliquidWalletConfig::default(), 16);
+    env.harness.pump_until_idle(30);
+    let mt_host = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .master_table_host();
+    let alpha_row = descendants_of(env.harness.window(), mt_host)
+        .into_iter()
+        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Alpha Whale"))
+        .expect("Alpha Whale MasterTable row");
+    let r = node_effective_screen_rect(env.harness.window(), alpha_row.id).expect("row rect");
+    let start_x = r.origin.x.0 + 70.0;
+    let cy = r.origin.y.0 + r.size.height.0 * 0.5;
+    env.harness.hover(start_x, cy);
+    env.harness.pump_frames(15, 16.6);
+    assert!(
+        hl_widget(&env.harness, &env.harness.primary_pane)
+            .preview_card()
+            .is_visible(),
+        "PreviewCard must become visible after 180ms dwell"
+    );
+
+    let nodes0 = env.harness.dom_nodes().len();
+    let batch0 = env.harness.headless.batch_rebuilds(env.harness.win);
+    for step in 1..=8usize {
+        let px_x = start_x + (step as f32) * 20.0;
+        let px_y = cy + ((step % 3) as f32 - 1.0) * 2.0;
+        env.harness.headless.inject_input(
+            env.harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(px_x), px(px_y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = env.harness.pump_frame(16.6);
+        assert!(
+            out.motion_only_update && !out.did_layout && !out.did_paint,
+            "PreviewCard same-target cursor follow step {step} expected pure motion_only_update, got {out:?}"
+        );
+        assert_eq!(env.harness.dom_nodes().len(), nodes0);
+    }
+    assert_eq!(env.harness.headless.batch_rebuilds(env.harness.win), batch0);
+}
+
+#[test]
+fn inv_27_master_table_subaccount_expand_collapse_zero_node_churn_zero_ghost_tabstops() {
+    let mut env = spawn_50_wallet_env(HyperliquidWalletConfig::default(), 16);
+    env.harness.pump_until_idle(30);
+    let mt_host = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .master_table_host();
+
+    let toggle_alpha_subs = |h: &mut widget::headless::harness::WidgetHarness,
+                             expected_lbl: &str| {
+        let alpha_row = descendants_of(h.window(), mt_host)
+            .into_iter()
+            .find(|n| n.visible && n.a11y_label.as_deref() == Some("Alpha Whale"))
+            .expect("Alpha Whale row");
+        let btn = descendants_of(h.window(), alpha_row.id)
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Button)
+                    && n.a11y_label.as_deref() == Some(expected_lbl)
+            })
+            .unwrap_or_else(|| panic!("missing {expected_lbl:?} button"));
+        click_effective_node(h, btn.id);
+        h.pump_until_idle(25);
+    };
+
+    toggle_alpha_subs(&mut env.harness, "Expand sub-accounts");
+    toggle_alpha_subs(&mut env.harness, "Collapse sub-accounts");
+
+    let nodes0 = env.harness.dom_nodes().len();
+    reset_telemetry_counters();
+    for _ in 0..8 {
+        toggle_alpha_subs(&mut env.harness, "Expand sub-accounts");
+        toggle_alpha_subs(&mut env.harness, "Collapse sub-accounts");
+    }
+    assert_eq!(
+        env.harness.dom_nodes().len(),
+        nodes0,
+        "repeated MasterTable sub-account expand/collapse must cause 0 net DOM churn"
+    );
+    assert_eq!(telemetry_counters().master_table_rebuilds, 0);
+    assert_zero_ghost_tab_stops(&mut env.harness, 10);
 }

@@ -55,6 +55,15 @@ struct KvSlot {
     value: RetainedTextHandle,
     visible: bool,
     divider_visible: bool,
+    mono: bool,
+}
+
+const fn sans_value_role(role: TextRole) -> TextRole {
+    match role {
+        TextRole::Numeric | TextRole::Code => TextRole::Body,
+        TextRole::NumericCompact => TextRole::Meta,
+        other => other,
+    }
 }
 
 pub struct KeyValueListHandle {
@@ -100,14 +109,26 @@ impl KeyValueListHandle {
             .wrap(TextWrap::NoWrap)
             .overflow(TextOverflow::Ellipsis)
             .max_lines(Some(1))
-            .layout(ls().flex_grow(1.0).flex_shrink(1.0).min_width(px(0.0)))
+            .layout(
+                ls().flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .flex_basis(px(0.0))
+                    .min_width(px(0.0)),
+            )
             .pointer_transparent(true)
             .mount(ctx, row, "");
         let value = RetainedText::new(RetainedTextMode::FixedBox, value_role, p.text_primary)
             .align(TextAlign::End)
             .wrap(TextWrap::NoWrap)
+            .overflow(TextOverflow::Ellipsis)
+            .max_lines(Some(1))
             .tabular(true)
-            .layout(ls().flex_shrink(0.0))
+            .layout(
+                ls().flex_grow(1.25)
+                    .flex_shrink(1.0)
+                    .flex_basis(px(0.0))
+                    .min_width(px(0.0)),
+            )
             .pointer_transparent(true)
             .mount(ctx, row, "");
         KvSlot {
@@ -117,6 +138,7 @@ impl KeyValueListHandle {
             value,
             visible: true,
             divider_visible: false,
+            mono: true,
         }
     }
 
@@ -169,8 +191,18 @@ impl KeyValueListHandle {
                 }
                 let _ = slot.label.set_text(window, item.label);
                 let val_col = item.value_color.unwrap_or(p.text_primary);
-                let _ = slot.value.set_color(window, val_col);
-                let _ = slot.value.set_text(window, item.value);
+                if slot.mono != item.mono {
+                    slot.mono = item.mono;
+                    let role = if item.mono {
+                        self.value_role
+                    } else {
+                        sans_value_role(self.value_role)
+                    };
+                    slot.value
+                        .set_mode_and_role(RetainedTextMode::FixedBox, role);
+                    slot.value.sync_theme(window, theme, val_col);
+                }
+                let _ = slot.value.set_text_and_color(window, item.value, val_col);
             } else {
                 if slot.visible {
                     slot.visible = false;

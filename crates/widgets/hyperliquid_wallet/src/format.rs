@@ -7,55 +7,7 @@ use i18n::translate::Translate;
 use smol_str::{SmolStr, format_smolstr};
 use time::{OffsetDateTime, UtcOffset};
 
-pub const PRIVACY_MASK: &str = "••••";
 pub const DASH_PLACEHOLDER: &str = "—";
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct PrivacyMask {
-    pub enabled: bool,
-}
-
-impl PrivacyMask {
-    pub const fn new(enabled: bool) -> Self {
-        Self { enabled }
-    }
-
-    pub fn usd(self, value: f64) -> SmolStr {
-        format_usd(value, self.enabled)
-    }
-
-    pub fn signed_usd(self, value: f64) -> SmolStr {
-        format_signed_usd(value, self.enabled)
-    }
-
-    pub fn compact_usd(self, value: f64) -> SmolStr {
-        format_compact_usd(value, self.enabled)
-    }
-
-    pub fn signed_compact_usd(self, value: f64) -> SmolStr {
-        format_signed_compact_usd(value, self.enabled)
-    }
-
-    pub fn qty(self, value: f64, qty_step: Option<Decimal>) -> SmolStr {
-        if self.enabled {
-            SmolStr::new_static(PRIVACY_MASK)
-        } else {
-            format_qty_with_step(value, qty_step)
-        }
-    }
-
-    pub fn pct(self, value: f64) -> SmolStr {
-        format_pct(value)
-    }
-
-    pub fn signed_pct(self, value: f64) -> SmolStr {
-        format_signed_pct(value)
-    }
-
-    pub fn leverage(self, value: f64) -> SmolStr {
-        format_leverage(value)
-    }
-}
 
 fn decimal_places_from_step(step: Decimal) -> Option<usize> {
     if step <= Decimal::ZERO {
@@ -209,10 +161,7 @@ fn format_with_commas(abs_val: f64, decimals: usize) -> String {
     out
 }
 
-pub fn format_usd(value: f64, privacy: bool) -> SmolStr {
-    if privacy {
-        return SmolStr::new_static(PRIVACY_MASK);
-    }
+pub fn format_usd(value: f64) -> SmolStr {
     if !value.is_finite() {
         return SmolStr::new_static(DASH_PLACEHOLDER);
     }
@@ -222,10 +171,7 @@ pub fn format_usd(value: f64, privacy: bool) -> SmolStr {
     format_smolstr!("{sign}${body}")
 }
 
-pub fn format_signed_usd(value: f64, privacy: bool) -> SmolStr {
-    if privacy {
-        return SmolStr::new_static(PRIVACY_MASK);
-    }
+pub fn format_signed_usd(value: f64) -> SmolStr {
     if !value.is_finite() {
         return SmolStr::new_static(DASH_PLACEHOLDER);
     }
@@ -259,10 +205,7 @@ fn compact_parts(abs_val: f64) -> (f64, &'static str, usize) {
     }
 }
 
-pub fn format_compact_usd(value: f64, privacy: bool) -> SmolStr {
-    if privacy {
-        return SmolStr::new_static(PRIVACY_MASK);
-    }
+pub fn format_compact_usd(value: f64) -> SmolStr {
     if !value.is_finite() {
         return SmolStr::new_static(DASH_PLACEHOLDER);
     }
@@ -272,10 +215,7 @@ pub fn format_compact_usd(value: f64, privacy: bool) -> SmolStr {
     format_smolstr!("{sign}${scaled:.dp$}{suffix}")
 }
 
-pub fn format_signed_compact_usd(value: f64, privacy: bool) -> SmolStr {
-    if privacy {
-        return SmolStr::new_static(PRIVACY_MASK);
-    }
+pub fn format_signed_compact_usd(value: f64) -> SmolStr {
     if !value.is_finite() {
         return SmolStr::new_static(DASH_PLACEHOLDER);
     }
@@ -450,47 +390,6 @@ pub fn format_lock_remaining(
             &[("minutes", &minutes)],
         )
     }
-}
-
-pub fn escape_csv_field(field: &str, out: &mut String) {
-    let needs_quotes = field
-        .bytes()
-        .any(|b| matches!(b, b',' | b'"' | b'\r' | b'\n'));
-    if !needs_quotes {
-        out.push_str(field);
-        return;
-    }
-    out.push('"');
-    for ch in field.chars() {
-        if ch == '"' {
-            out.push_str("\"\"");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('"');
-}
-
-pub fn export_csv<S: AsRef<str>>(headers: &[&str], rows: &[Vec<S>]) -> String {
-    let est_bytes = headers.len() * 12 + rows.len() * headers.len().max(1) * 16;
-    let mut out = String::with_capacity(est_bytes);
-    for (idx, h) in headers.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        escape_csv_field(h, &mut out);
-    }
-    out.push_str("\r\n");
-    for row in rows {
-        for (idx, cell) in row.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            escape_csv_field(cell.as_ref(), &mut out);
-        }
-        out.push_str("\r\n");
-    }
-    out
 }
 
 pub fn explorer_address_url(address: EvmAddress) -> SmolStr {

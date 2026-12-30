@@ -596,6 +596,7 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot + 'static, S: PinnedSummarySlot 
             geom_dirty: true,
             last_table_w: -1.0,
             last_table_h: -1.0,
+            viewport_hint: None,
             h_shared,
             col_pool_rebuilds: 0,
             responsive_tier_switches: 0,
@@ -622,6 +623,7 @@ pub struct TableHandle<K: Eq + Hash + Clone, R: RowSlot, S: PinnedSummarySlot = 
     geom_dirty: bool,
     last_table_w: f32,
     last_table_h: f32,
+    viewport_hint: Option<(f32, f32)>,
     h_shared: Rc<RefCell<HorizontalScrollShared>>,
     col_pool_rebuilds: u64,
     responsive_tier_switches: u64,
@@ -786,21 +788,32 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot, S: PinnedSummarySlot> TableHand
         self.list.prewarm_slots(ctx, count, self.normal_row_height);
     }
 
+    pub fn set_viewport_hint(&mut self, table_size: Option<(f32, f32)>, list_height: Option<f32>) {
+        self.viewport_hint =
+            table_size.filter(|(w, h)| w.is_finite() && *w > 0.5 && h.is_finite() && *h > 0.5);
+        self.list.set_viewport_height_hint(list_height);
+    }
+
     pub fn sync_scroll_motion_only(&mut self, window: &mut Window) -> bool {
         self.list.sync_scroll_motion_only(window, &[])
     }
 
     fn sync_geometry(&mut self, ctx: &mut UiContext<'_>) -> (f32, RowSyncOptions) {
-        let rect = ctx.window.node_screen_rect(self.root);
-        let table_w = if rect.size.width.0.is_finite() && rect.size.width.0 > 0.5 {
-            rect.size.width.0
+        let (table_w, table_h) = if let Some(hint) = self.viewport_hint {
+            hint
         } else {
-            ctx.window.viewport().width.0
-        };
-        let table_h = if rect.size.height.0.is_finite() && rect.size.height.0 > 0.5 {
-            rect.size.height.0
-        } else {
-            ctx.window.viewport().height.0
+            let rect = ctx.window.node_screen_rect(self.root);
+            let w = if rect.size.width.0.is_finite() && rect.size.width.0 > 0.5 {
+                rect.size.width.0
+            } else {
+                ctx.window.viewport().width.0
+            };
+            let h = if rect.size.height.0.is_finite() && rect.size.height.0 > 0.5 {
+                rect.size.height.0
+            } else {
+                ctx.window.viewport().height.0
+            };
+            (w, h)
         };
 
         if !self.geom_dirty
@@ -937,7 +950,13 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot, S: PinnedSummarySlot> TableHand
             self.list.set_rows_scroll_x(ctx.window, vis_cols.sub_x);
         }
 
-        if let Some(hdr) = &mut self.header {
+        if let Some(hdr) = &mut self.header
+            && !ctx
+                .window
+                .tree()
+                .layout_style(hdr.root())
+                .is_some_and(|s| s.taffy.display == taffy::style::Display::None)
+        {
             let hs = self.h_shared.borrow();
             let rebuilds = hdr.sync(
                 ctx,

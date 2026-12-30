@@ -241,6 +241,7 @@ struct LayoutSlot {
     last_p_snap: [f32; 4],
     last_hidden: bool,
     last_overflow_hidden: bool,
+    hidden_subtree_settled: bool,
 }
 
 impl LayoutSlot {
@@ -265,6 +266,7 @@ impl Default for LayoutSlot {
             last_p_snap: [f32::NAN; 4],
             last_hidden: false,
             last_overflow_hidden: false,
+            hidden_subtree_settled: false,
         }
     }
 }
@@ -378,7 +380,9 @@ impl LayoutStore {
         self.scratch.clear();
         self.scratch.push(root);
         while let Some(n) = self.scratch.pop() {
-            self.slots[n.index() as usize].invalidate(self.epoch);
+            let s = &mut self.slots[n.index() as usize];
+            s.invalidate(self.epoch);
+            s.hidden_subtree_settled = false;
             self.scratch.extend_from_slice(tree.children_slice(n));
         }
     }
@@ -453,7 +457,8 @@ impl LayoutStore {
                 .resize_with(tree.slots_len(), LayoutSlot::default);
         }
         let dpr = clean_dpr(scale.value());
-        let vp_chg = self.last_viewport != vp || self.last_scale != scale;
+        let scale_chg = self.last_scale != scale;
+        let vp_chg = self.last_viewport != vp || scale_chg;
         if vp_chg {
             (self.last_viewport, self.last_scale) = (vp, scale);
             tree.mark_dirty(tree.root(), DirtyFlags::LAYOUT);
@@ -467,7 +472,28 @@ impl LayoutStore {
         let mut sub_roots: Vec<NodeId> = Vec::new();
         let mut use_root = full;
         if full {
-            self.slots.iter_mut().for_each(|s| s.invalidate(self.epoch));
+            if scale_chg {
+                for s in &mut self.slots {
+                    s.invalidate(self.epoch);
+                    s.hidden_subtree_settled = false;
+                }
+            } else {
+                self.slots.iter_mut().for_each(|s| s.invalidate(self.epoch));
+                for &n in &raw {
+                    if n == root_id || !tree.is_alive(n) {
+                        continue;
+                    }
+                    let prev = self.slots[n.index() as usize].taffy_layout.size;
+                    if prev.width <= 0.0 || prev.height <= 0.0 {
+                        self.clear_subtree(tree, n);
+                    }
+                    let mut cur = Some(n);
+                    while let Some(c) = cur {
+                        self.slots[c.index() as usize].hidden_subtree_settled = false;
+                        cur = (c != root_id).then(|| tree.parent(c)).flatten();
+                    }
+                }
+            }
         } else {
             use_root = raw.iter().any(|&n| {
                 tree.layout_style(n)
@@ -485,6 +511,7 @@ impl LayoutStore {
                 while let Some(c) = cur {
                     let s = &mut self.slots[c.index() as usize];
                     s.invalidate(self.epoch);
+                    s.hidden_subtree_settled = false;
                     if !use_root && c != n && c != root_id && is_boundary(tree, scroll, s, c) {
                         if !sub_roots.contains(&c) {
                             sub_roots.push(c);
@@ -599,16 +626,24 @@ impl LayoutStore {
             }
             let prev_hidden = s.last_hidden;
             let prev_ov_hidden = s.last_overflow_hidden;
+            let layout_style = tree.layout_style(node);
+            let hidden =
+                anc_hidden || layout_style.is_some_and(|st| st.taffy.display == Display::None);
+            if hidden
+                && s.hidden_subtree_settled
+                && prev_hidden == anc_hidden
+                && prev_ov_hidden == anc_ov_hidden
+            {
+                continue;
+            }
             (
                 s.last_p_unr,
                 s.last_p_snap,
                 s.last_hidden,
                 s.last_overflow_hidden,
-            ) = (p_unr, p_snap, anc_hidden, anc_ov_hidden);
+                s.hidden_subtree_settled,
+            ) = (p_unr, p_snap, anc_hidden, anc_ov_hidden, hidden);
             let l = s.taffy_layout;
-            let layout_style = tree.layout_style(node);
-            let hidden =
-                anc_hidden || layout_style.is_some_and(|st| st.taffy.display == Display::None);
             let hide_ov_kids = !hidden && layout_style.is_some_and(|st| st.hide_overflow_children);
             let is_col = layout_style.is_some_and(|st| {
                 matches!(
@@ -617,7 +652,11 @@ impl LayoutStore {
                 )
             });
             let unr = [p_unr[0] + l.location.x, p_unr[1] + l.location.y];
-            let (phys, dev) = if let Some(snapped) = snap_parity_box(tree, node, l, p_snap) {
+            let (phys, dev) = if hidden {
+                let x = fin_f32(unr[0], 0.0).round();
+                let y = fin_f32(unr[1], 0.0).round();
+                ([x, y, 0.0, 0.0], [x as i32, y as i32, x as i32, y as i32])
+            } else if let Some(snapped) = snap_parity_box(tree, node, l, p_snap) {
                 snapped
             } else {
                 let circle = is_pure_circle(tree, node, l.size.width, l.size.height, dpr);
@@ -754,14 +793,17 @@ impl LayoutStore {
                         stack.push((c, unr, sn, child_scroll, hidden, ov_flag));
                     }
                 }
+            } else if hidden {
+                for &c in children.iter().rev() {
+                    stack.push((c, unr, sn, child_scroll, true, anc_ov_hidden));
+                }
             } else {
                 for &c in children.iter().rev() {
-                    let oof = !hidden
-                        && tree.layout_style(c).is_some_and(|st| {
-                            st.taffy.position.is_out_of_flow() && st.taffy.display != Display::None
-                        });
+                    let oof = tree.layout_style(c).is_some_and(|st| {
+                        st.taffy.position.is_out_of_flow() && st.taffy.display != Display::None
+                    });
                     if !oof {
-                        stack.push((c, unr, sn, child_scroll, hidden, anc_ov_hidden));
+                        stack.push((c, unr, sn, child_scroll, false, anc_ov_hidden));
                     }
                 }
             }
@@ -804,6 +846,29 @@ impl TaffyAdapter<'_> {
             .get(u64::from(id) as usize)
             .filter(|s| s.scaled_style_version != 0)
             .map_or(&self.def_s.taffy, |s| &s.scaled_style)
+    }
+    fn mark_hidden_subtree(&mut self, root: NodeId) {
+        let zero = Layout::with_order(0);
+        let mut stack: SmallVec<[NodeId; 64]> = SmallVec::new();
+        stack.push(root);
+        while let Some(n) = stack.pop() {
+            let idx = n.index() as usize;
+            if let Some(s) = self.slots.get_mut(idx) {
+                if s.hidden_subtree_settled {
+                    continue;
+                }
+                if s.taffy_layout != zero {
+                    s.taffy_layout = zero;
+                    s.dirty_gen = self.epoch;
+                }
+                if !s.hoisted.is_empty() {
+                    s.hoisted.clear();
+                    s.dirty_gen = self.epoch;
+                }
+                s.cache.clear();
+            }
+            stack.extend_from_slice(self.tree.children_slice(n));
+        }
     }
 }
 
@@ -878,7 +943,12 @@ impl LayoutPartialTree for TaffyAdapter<'_> {
             let kind = ad.tree.kind(dom_id).unwrap_or(NodeKind::Box);
             let has_ch = matches!(kind, NodeKind::Box) && ad.tree.child_count(dom_id) > 0;
             let mut out = match ad.st(id).display {
-                Display::None => return compute_hidden_layout(ad, id),
+                Display::None => {
+                    if !ad.slots[u64::from(id) as usize].hidden_subtree_settled {
+                        ad.mark_hidden_subtree(dom_id);
+                    }
+                    return LayoutOutput::HIDDEN;
+                }
                 Display::Flex if has_ch => compute_flexbox_layout(ad, id, inputs),
                 _ => {
                     ad.clear_hoisted_children(id);

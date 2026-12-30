@@ -1392,7 +1392,7 @@ pub fn seed_rich_wallets_hub(
                 a,
                 Ok(HyperliquidPage {
                     items: fills,
-                    truncated: true,
+                    truncated: false,
                 }),
             );
             let mut fundings = Vec::new();
@@ -1707,6 +1707,7 @@ pub struct MountedWalletEnv {
     pub hub: Arc<CountingMarketHub>,
     pub book: Arc<HyperliquidAddressBookStore>,
     pub coord: Arc<HyperliquidWalletCoordinator>,
+    pub clock: Arc<ManualWalletClock>,
     pub audio: Arc<AudioHub>,
 }
 
@@ -1789,6 +1790,7 @@ pub fn mount_wallet_env(
         hub,
         book,
         coord,
+        clock,
         audio,
     }
 }
@@ -1886,6 +1888,7 @@ pub fn mount_two_pane_wallet_env(
             hub,
             book,
             coord,
+            clock,
             audio,
         },
         left_id,
@@ -2033,6 +2036,193 @@ pub fn click_effective_node(h: &mut WidgetHarness, node: NodeId) {
         r.origin.x.0 + r.size.width.0 * 0.5,
         r.origin.y.0 + r.size.height.0 * 0.5,
     );
+}
+
+pub fn drag_pointer(h: &mut WidgetHarness, from: (f32, f32), to: (f32, f32), steps: usize) {
+    let steps = steps.max(2);
+    let p0 = LogicalPoint::new(px(from.0), px(from.1));
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: p0,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: p0,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    for step in 1..=steps {
+        let t = step as f32 / steps as f32;
+        let x = from.0 + (to.0 - from.0) * t;
+        let y = from.1 + (to.1 - from.1) * t;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(x), px(y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        h.pump_frame(16.6);
+    }
+    let p1 = LogicalPoint::new(px(to.0), px(to.1));
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: p1,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(25);
+}
+
+pub fn open_detail_row(env: &mut MountedWalletEnv, label: &str) {
+    let (is_detail, mt_host, mc_host, ll_host) = {
+        let w = hl_widget(&env.harness, &env.harness.primary_pane);
+        (
+            w.is_detail_open(),
+            w.shell().master_table_host(),
+            w.shell().master_cards_host(),
+            w.shell().left_list_host(),
+        )
+    };
+    let host = if is_detail {
+        ll_host
+    } else if hl_widget(&env.harness, &env.harness.primary_pane)
+        .config_ref()
+        .overview_view_mode
+        == widget_hyperliquid_wallet::config::OverviewViewMode::Cards
+    {
+        mc_host
+    } else {
+        mt_host
+    };
+    let row = descendants_of(env.harness.window(), host)
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_label.as_deref() == Some(label)
+                && effective_opacity(env.harness.window(), n.id) > 0.5
+                && node_effective_screen_rect(env.harness.window(), n.id)
+                    .is_some_and(|r| r.origin.y.0 > -500.0 && r.size.width.0 > 10.0)
+        })
+        .unwrap_or_else(|| panic!("row/card {label:?} not found under host {host:?}"));
+    let r = node_effective_screen_rect(env.harness.window(), row.id).expect("row rect");
+    env.harness
+        .click(r.origin.x.0 + 48.0, r.origin.y.0 + r.size.height.0 * 0.5);
+    env.harness.pump_until_idle(30);
+}
+
+pub fn close_detail(env: &mut MountedWalletEnv) {
+    let btn = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .detail_close_btn_node();
+    click_effective_node(&mut env.harness, btn);
+    env.harness.pump_until_idle(30);
+}
+
+pub fn open_detail_tab(env: &mut MountedWalletEnv, target_label: &str, tab_label: &str) {
+    open_detail_row(env, target_label);
+    env.harness.click_a11y(accesskit::Role::Tab, tab_label);
+    env.harness.pump_until_idle(30);
+}
+
+pub fn seed_sub_account_hub_data(hub: &CountingMarketHub, sub: EvmAddress, now_ms: i64) {
+    let mut st = hub.inner.state.write();
+    st.hl_perp_states.insert(
+        sub,
+        Ok(HyperliquidPerpetualState {
+            collateral_token: SmolStr::new_static("USDC"),
+            margin_summary: HyperliquidMarginSummary {
+                account_value: dec(45_000.0),
+                total_ntl_pos: dec(90_000.0),
+                total_raw_usd: dec(45_000.0),
+                total_margin_used: dec(9_000.0),
+            },
+            withdrawable: dec(36_000.0),
+            positions: vec![make_perp_pos(
+                perp_listing("ARB"),
+                None,
+                5_000.0,
+                PositionSide::Long,
+                1.10,
+                1.25,
+                Some(0.85),
+                5,
+            )],
+            ..HyperliquidPerpetualState::default()
+        }),
+    );
+    st.hl_spot_states.insert(
+        sub,
+        Ok(HyperliquidSpotState {
+            balances: vec![HyperliquidSpotBalance {
+                asset: SmolStr::new_static("USDC"),
+                token_index: Some(0),
+                total: dec(5_000.0),
+                hold: Decimal::ZERO,
+                entry_ntl: None,
+            }],
+            ..HyperliquidSpotState::default()
+        }),
+    );
+    st.hl_open_orders.insert(
+        sub,
+        Ok(vec![HyperliquidOpenOrder {
+            listing: perp_listing("ARB"),
+            dex: None,
+            order_id: 7701,
+            side: TradeSide::Buy,
+            quantity: dec(1_000.0),
+            orig_quantity: Some(dec(1_000.0)),
+            price: dec(1.15),
+            kind: HyperliquidOrderKind::Limit,
+            tif: Some(HyperliquidTimeInForce::Gtc),
+            trigger_condition: None,
+            cloid: None,
+            reduce_only: false,
+            is_trigger: false,
+            is_position_tpsl: false,
+            timestamp: ts(now_ms - 1_200_000),
+            children: Vec::new(),
+        }]),
+    );
+    st.hl_user_fills.insert(
+        sub,
+        Ok(HyperliquidPage {
+            items: vec![HyperliquidUserFill {
+                address: sub,
+                listing: perp_listing("ARB"),
+                tid: 77_001,
+                oid: 77_001,
+                hash: Some(tx_hash(77_001)),
+                timestamp: ts(now_ms - 3_600_000),
+                side: TradeSide::Buy,
+                quantity: dec(2_500.0),
+                price: dec(1.12),
+                start_position: dec(0.0),
+                closed_pnl: dec(420.0),
+                fee: dec(2.0),
+                fee_token: SmolStr::new_static("USDC"),
+                builder_fee: None,
+                twap_id: None,
+                crossed: true,
+                liquidation: None,
+                direction: Some(HyperliquidFillDirection::OpenLong),
+            }],
+            truncated: false,
+        }),
+    );
+    st.hl_portfolios
+        .insert(sub, Ok(make_portfolio(now_ms, 45_000.0, 32)));
+    st.hl_user_roles
+        .insert(sub, Ok(HyperliquidUserRole::SubAccount { master: addr(1) }));
 }
 
 pub fn color_rgb_eq(a: Color, b: Color) -> bool {

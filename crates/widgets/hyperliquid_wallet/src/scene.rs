@@ -203,7 +203,6 @@ pub fn build_equity_pnl_chart(
     canvas_h: f32,
     palette: &TerminalPalette,
     is_pnl_mode: bool,
-    privacy: bool,
     tz: UtcOffset,
     scratch: &mut SceneScratch,
 ) -> ChartBuildOutput {
@@ -252,7 +251,7 @@ pub fn build_equity_pnl_chart(
         scratch.y_ticks.push(AxisTick {
             coord: y,
             value: tick,
-            label: format_compact_usd(tick, privacy),
+            label: format_compact_usd(tick),
         });
     }
     push_horizontal_grid(
@@ -421,10 +420,7 @@ pub fn build_drawdown_chart(
     }
 }
 
-pub fn build_exposure_chart_data(
-    summary: &ExposureRiskSummary,
-    privacy: bool,
-) -> ExposureChartData {
+pub fn build_exposure_chart_data(summary: &ExposureRiskSummary) -> ExposureChartData {
     let treemap_items = summary
         .treemap_tiles
         .iter()
@@ -432,7 +428,7 @@ pub fn build_exposure_chart_data(
             id: tile.coin.clone(),
             title: tile.coin.clone(),
             subtitle: format_signed_pct(tile.roe_pct),
-            detail: format_compact_usd(tile.notional_usd, privacy),
+            detail: format_compact_usd(tile.notional_usd),
             weight: tile.notional_usd.max(0.0),
             color: TreemapColorValue::diverging(tile.roe_pct, 25.0),
             highlighted: false,
@@ -453,7 +449,6 @@ pub fn build_daily_net_pnl_chart(
     canvas_w: f32,
     canvas_h: f32,
     palette: &TerminalPalette,
-    privacy: bool,
     tz: UtcOffset,
     scratch: &mut SceneScratch,
 ) -> ChartBuildOutput {
@@ -489,7 +484,7 @@ pub fn build_daily_net_pnl_chart(
         scratch.y_ticks.push(AxisTick {
             coord: y,
             value: tick,
-            label: format_compact_usd(tick, privacy),
+            label: format_compact_usd(tick),
         });
     }
     push_horizontal_grid(
@@ -554,7 +549,6 @@ pub fn build_coin_net_pnl_chart(
     canvas_w: f32,
     canvas_h: f32,
     palette: &TerminalPalette,
-    privacy: bool,
     scratch: &mut SceneScratch,
 ) -> (ChartBuildOutput, Vec<CoinBarHitBox>) {
     scratch.clear();
@@ -594,7 +588,7 @@ pub fn build_coin_net_pnl_chart(
         scratch.y_ticks.push(AxisTick {
             coord: y,
             value: tick,
-            label: format_compact_usd(tick, privacy),
+            label: format_compact_usd(tick),
         });
     }
     push_horizontal_grid(
@@ -652,20 +646,6 @@ pub fn build_coin_net_pnl_chart(
         ts_max: slice_len as i64,
     };
     (output, hit_boxes)
-}
-
-pub fn build_compact_overview_curve(
-    points: &[(i64, f64)],
-    canvas_w: f32,
-    canvas_h: f32,
-    palette: &TerminalPalette,
-    privacy: bool,
-    tz: UtcOffset,
-    scratch: &mut SceneScratch,
-) -> ChartBuildOutput {
-    build_equity_pnl_chart(
-        points, canvas_w, canvas_h, palette, false, privacy, tz, scratch,
-    )
 }
 
 pub fn build_hover_overlay(

@@ -1,6 +1,7 @@
-use std::sync::Arc;
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use crate::{
+    animation::PropertyKind,
     app::Window,
     context::UiContext,
     controls::{
@@ -8,9 +9,9 @@ use crate::{
         overlay::{HoverCard, PersistentHoverCardHandle},
         text::{RetainedText, RetainedTextHandle, RetainedTextMode},
     },
-    interaction::{PopupAlign, PopupSide},
+    interaction::{PopupAlign, PopupPlacement, PopupSide},
     internal::layout_helpers::ls,
-    math::{LogicalPoint, LogicalPx, px},
+    math::{LogicalPoint, LogicalPx, LogicalRect, fin_f32, px},
     text::shaper::{TextOverflow, TextWrap},
     theme::{TextRole, Theme},
     tree::NodeId,
@@ -23,6 +24,8 @@ pub struct PlotHoverCardHandle {
     title_visible: bool,
     kv: KeyValueListHandle,
     theme: Arc<Theme>,
+    last_anchor: Rc<Cell<Option<LogicalPoint>>>,
+    visible_flag: Rc<Cell<bool>>,
 }
 
 impl PlotHoverCardHandle {
@@ -63,6 +66,40 @@ impl PlotHoverCardHandle {
                 title_slot = Some(title);
                 kv_slot = Some(kv);
             });
+        let last_anchor: Rc<Cell<Option<LogicalPoint>>> = Rc::new(Cell::new(None));
+        let visible_flag = Rc::new(Cell::new(false));
+        let card_root = card.root();
+        let anchor_obs = Rc::clone(&last_anchor);
+        let vis_obs = Rc::clone(&visible_flag);
+        ctx.window.on_layout_change(card_root, move |geom, win| {
+            if !vis_obs.get() {
+                return;
+            }
+            let Some(pt) = anchor_obs.get() else {
+                return;
+            };
+            let size = geom.local_rect.size;
+            if !(size.width.0.is_finite()
+                && size.height.0.is_finite()
+                && size.width.0 > 0.0
+                && size.height.0 > 0.0)
+            {
+                return;
+            }
+            let origin = PopupPlacement {
+                anchor: LogicalRect::new(pt.x, pt.y, px(0.0), px(0.0)),
+                side: PopupSide::Right,
+                align: PopupAlign::Start,
+                offset: 12.0,
+                margin: 8.0,
+            }
+            .compute_origin(size, win.viewport());
+            let dpr = win.scale().value().max(1.0);
+            let sx = fin_f32((origin.x.0 * dpr).round() / dpr, 0.0);
+            let sy = fin_f32((origin.y.0 * dpr).round() / dpr, 0.0);
+            win.set_motion_scalar(card_root, PropertyKind::TranslateX, sx);
+            win.set_motion_scalar(card_root, PropertyKind::TranslateY, sy);
+        });
         Self {
             anchor_owner,
             card,
@@ -70,6 +107,8 @@ impl PlotHoverCardHandle {
             title_visible: false,
             kv: kv_slot.expect("hover card kv"),
             theme,
+            last_anchor,
+            visible_flag,
         }
     }
 
@@ -108,6 +147,8 @@ impl PlotHoverCardHandle {
             let _ = self.title.set_text(window, t);
         }
         self.kv.sync(window, &self.theme, rows, footer);
+        self.last_anchor.set(Some(anchor));
+        self.visible_flag.set(true);
         self.card.show_at_point(window, anchor, None, &self.theme);
     }
 
@@ -132,7 +173,21 @@ impl PlotHoverCardHandle {
         self.present_inner(window, anchor, Some(title), rows, footer);
     }
 
+    pub fn move_to(&mut self, window: &mut Window, anchor: LogicalPoint) {
+        if !self.card.is_visible() {
+            return;
+        }
+        if !window.is_alive(self.anchor_owner) {
+            self.hide(window);
+            return;
+        }
+        self.last_anchor.set(Some(anchor));
+        self.card.move_to(window, anchor, &self.theme);
+    }
+
     pub fn hide(&mut self, window: &mut Window) {
+        self.visible_flag.set(false);
+        self.last_anchor.set(None);
         self.card.hide(window, &self.theme);
     }
 
@@ -145,6 +200,8 @@ impl PlotHoverCardHandle {
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
+        self.visible_flag.set(false);
+        self.last_anchor.set(None);
         self.card.unmount(window);
     }
 }

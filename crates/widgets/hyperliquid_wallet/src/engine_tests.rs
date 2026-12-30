@@ -1,12 +1,13 @@
-use data_core::{address::EvmAddress, decimal::Decimal};
+use ahash::{AHashMap, AHashSet};
+use data_core::{address::EvmAddress, decimal::Decimal, time::UnixMillis};
 use market_model::{
     hyperliquid::{
         HyperliquidAssetContext, HyperliquidMarginSummary, HyperliquidPerpetualPosition,
         HyperliquidPerpetualState, HyperliquidSpotBalance, HyperliquidSpotState,
-        HyperliquidSubAccount, HyperliquidUserAbstraction,
+        HyperliquidSubAccount, HyperliquidUserAbstraction, HyperliquidUserFill,
     },
     instrument::ListingKey,
-    market::PositionSide,
+    market::{PositionSide, TradeSide},
     venue::{HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, VenueId, VenueRoute},
 };
 use proptest::prelude::*;
@@ -15,14 +16,23 @@ use smol_str::SmolStr;
 use crate::{
     address_book::{AddressBookDocument, BundleId, WalletBundle, WalletEntry, WalletStreamMode},
     analytics::{aggregate_wallet_metrics, compute_wallet_metrics},
-    config::{ActiveScope, DustFilter, SortDirection, SortSpec},
-    engine::{ProjectionScratch, WalletEngine, ascii_contains_ignore_case},
-    model::{RowKey, WalletAccountState},
+    config::{DustFilter, SortDirection, SortSpec},
+    engine::{
+        MasterCategory, MasterProjection, MasterProjectionQuery, MasterRowRef, ProjectionScratch,
+        WalletEngine, ascii_contains_ignore_case,
+    },
+    model::{DetailTarget, MasterSortColumn, RowKey, WalletAccountState, WalletHistoryState},
 };
 
 fn addr(n: u8) -> EvmAddress {
     let mut b = [0u8; 20];
     b[19] = n;
+    EvmAddress::from_bytes(b)
+}
+
+fn addr_u16(n: u16) -> EvmAddress {
+    let mut b = [0u8; 20];
+    b[18..20].copy_from_slice(&n.to_be_bytes());
     EvmAddress::from_bytes(b)
 }
 
@@ -44,8 +54,37 @@ fn dec(v: i64, scale: u32) -> Decimal {
     Decimal::new(v, scale)
 }
 
+fn btc_long_perp_state(av: i64, size: i64, entry: i64) -> HyperliquidPerpetualState {
+    HyperliquidPerpetualState {
+        collateral_token: SmolStr::new("USDC"),
+        margin_summary: HyperliquidMarginSummary {
+            account_value: dec(av, 0),
+            ..HyperliquidMarginSummary::default()
+        },
+        positions: vec![HyperliquidPerpetualPosition {
+            listing: perp_key("BTC/USDC:USDC"),
+            dex: None,
+            size: dec(size, 0),
+            side: PositionSide::Long,
+            entry_price: Some(dec(entry, 0)),
+            mark_price: Some(dec(entry, 0)),
+            liquidation_price: Some(dec(entry / 2, 0)),
+            position_value: Some(dec(size * entry, 0)),
+            unrealized_pnl: dec(0, 0),
+            margin: Some(dec(10_000, 0)),
+            funding_all_time: None,
+            funding_since_open: dec(0, 0),
+            funding_since_change: None,
+            leverage: None,
+            return_on_equity: None,
+            max_leverage: None,
+        }],
+        ..HyperliquidPerpetualState::default()
+    }
+}
+
 #[test]
-fn fast_tick_touches_only_holders_and_updates_dirty_masks() {
+fn fast_tick_touches_only_holders_and_updates_dirty_bitsets() {
     let mut engine = WalletEngine::new();
     let bid = BundleId::new_static("b1");
     let book = AddressBookDocument {
@@ -86,32 +125,7 @@ fn fast_tick_touches_only_holders_and_updates_dirty_masks() {
     engine.sync_address_book(&book);
 
     let mut w1 = WalletAccountState::new(addr(1));
-    w1.perp_state = Some(HyperliquidPerpetualState {
-        collateral_token: SmolStr::new("USDC"),
-        margin_summary: HyperliquidMarginSummary {
-            account_value: dec(50_000, 0),
-            ..HyperliquidMarginSummary::default()
-        },
-        positions: vec![HyperliquidPerpetualPosition {
-            listing: perp_key("BTC/USDC:USDC"),
-            dex: None,
-            size: dec(1, 0),
-            side: PositionSide::Long,
-            entry_price: Some(dec(50_000, 0)),
-            mark_price: Some(dec(50_000, 0)),
-            liquidation_price: Some(dec(40_000, 0)),
-            position_value: Some(dec(50_000, 0)),
-            unrealized_pnl: dec(0, 0),
-            margin: Some(dec(10_000, 0)),
-            funding_all_time: None,
-            funding_since_open: dec(0, 0),
-            funding_since_change: None,
-            leverage: None,
-            return_on_equity: None,
-            max_leverage: None,
-        }],
-        ..HyperliquidPerpetualState::default()
-    });
+    w1.perp_state = Some(btc_long_perp_state(50_000, 1, 50_000));
     engine.upsert_wallet_state(w1);
 
     let mut w2 = WalletAccountState::new(addr(2));
@@ -152,15 +166,125 @@ fn fast_tick_touches_only_holders_and_updates_dirty_masks() {
         1.0,
         false,
     );
-    assert_eq!(delta.dirty_wallets, 1u64 << 0);
-    assert_eq!(delta.dirty_bundles, 1u64 << 0);
+    assert!(delta.dirty_wallets.contains(0));
+    assert!(!delta.dirty_wallets.contains(1));
+    assert!(delta.dirty_bundles.contains(0));
     assert_eq!(delta.touched_positions, 1);
+    assert!((engine.account_metrics(addr(1)).unwrap().perp_upnl - 2_000.0).abs() < 1e-6);
     assert!((engine.state(addr(1)).unwrap().metrics.perp_upnl - 2_000.0).abs() < 1e-6);
     assert!((engine.bundle_aggregate(&bid).unwrap().perp_upnl - 2_000.0).abs() < 1e-6);
 }
 
 #[test]
-fn bundle_and_master_sub_rollup_deduplicates_overlapping_addresses() {
+fn sub_account_light_mount_on_demand_activation_and_over_128_slot_bitset() {
+    let mut engine = WalletEngine::new();
+    let mut wallets = Vec::new();
+    for i in 1..=50u16 {
+        wallets.push(WalletEntry {
+            address: addr_u16(i),
+            alias: SmolStr::new(format!("W{i}")),
+            note: SmolStr::default(),
+            tags: Vec::new(),
+            color_slot: 0,
+            pinned: false,
+            stream_mode: WalletStreamMode::RestPoll,
+            alerts_enabled: true,
+            created_at_ms: 0,
+        });
+    }
+    let book = AddressBookDocument {
+        schema_version: 1,
+        wallets,
+        bundles: Vec::new(),
+    };
+    engine.sync_address_book(&book);
+
+    let mut next_sub = 1_000u16;
+    let mut last_volatile_sub = addr_u16(1_000);
+    let mut pure_stable_sub = addr_u16(1_000);
+    for i in 1..=45u16 {
+        let parent = addr_u16(i);
+        let mut st = WalletAccountState::new(parent);
+        let s1 = addr_u16(next_sub);
+        next_sub += 1;
+        let s2 = addr_u16(next_sub);
+        next_sub += 1;
+        if i == 1 {
+            pure_stable_sub = s1;
+        }
+        last_volatile_sub = s2;
+        st.sub_accounts = vec![
+            HyperliquidSubAccount {
+                name: SmolStr::new("Stable"),
+                sub_account_user: s1,
+                master: parent,
+                clearinghouse_state: HyperliquidPerpetualState::default(),
+                spot_state: HyperliquidSpotState {
+                    balances: vec![HyperliquidSpotBalance {
+                        asset: SmolStr::new("USDC"),
+                        token_index: Some(0),
+                        total: dec(4_000, 0),
+                        hold: dec(0, 0),
+                        entry_ntl: None,
+                    }],
+                    ..HyperliquidSpotState::default()
+                },
+            },
+            HyperliquidSubAccount {
+                name: SmolStr::new("Perp"),
+                sub_account_user: s2,
+                master: parent,
+                clearinghouse_state: btc_long_perp_state(20_000, 1, 50_000),
+                spot_state: HyperliquidSpotState::default(),
+            },
+        ];
+        engine.upsert_wallet_state(st);
+    }
+
+    assert_eq!(engine.account_slot_count(), 140);
+    assert_eq!(engine.account_is_light_mounted(pure_stable_sub), Some(true));
+    assert_eq!(
+        engine.account_is_light_mounted(last_volatile_sub),
+        Some(true)
+    );
+    assert!(
+        (engine
+            .account_metrics(pure_stable_sub)
+            .unwrap()
+            .total_equity
+            - 4_000.0)
+            .abs()
+            < 1e-6
+    );
+
+    let mut active = AHashSet::new();
+    active.insert(pure_stable_sub);
+    active.insert(last_volatile_sub);
+    engine.set_active_sub_accounts(&active);
+    assert_eq!(engine.account_is_light_mounted(pure_stable_sub), Some(true));
+    assert_eq!(
+        engine.account_is_light_mounted(last_volatile_sub),
+        Some(false)
+    );
+
+    let slot_idx = engine.slot_index(last_volatile_sub).unwrap().0 as usize;
+    assert!(slot_idx >= 128);
+
+    let delta = engine.on_fast_asset_ctxs(
+        &[HyperliquidAssetContext {
+            listing: perp_key("BTC/USDC:USDC"),
+            mark_price: Some(dec(55_000, 0)),
+            mid_price: None,
+        }],
+        1.0,
+        true,
+    );
+    assert!(delta.dirty_wallets.contains(slot_idx));
+    assert!((engine.account_metrics(last_volatile_sub).unwrap().perp_upnl - 5_000.0).abs() < 1e-6);
+}
+
+#[test]
+fn bundle_and_master_sub_rollup_deduplicates_overlapping_addresses_even_on_fast_tick() {
     let mut engine = WalletEngine::new();
     let master = addr(1);
     let sub_addr = addr(2);
@@ -215,43 +339,249 @@ fn bundle_and_master_sub_rollup_deduplicates_overlapping_addresses() {
         name: SmolStr::new("Sub 1"),
         sub_account_user: sub_addr,
         master,
-        clearinghouse_state: HyperliquidPerpetualState {
-            collateral_token: SmolStr::new("USDC"),
-            margin_summary: HyperliquidMarginSummary {
-                account_value: dec(5_000, 0),
-                ..HyperliquidMarginSummary::default()
-            },
-            ..HyperliquidPerpetualState::default()
-        },
+        clearinghouse_state: btc_long_perp_state(5_000, 1, 50_000),
         spot_state: HyperliquidSpotState::default(),
     }];
     engine.upsert_wallet_state(st_master);
 
     let mut st_sub = WalletAccountState::new(sub_addr);
-    st_sub.perp_state = Some(HyperliquidPerpetualState {
-        collateral_token: SmolStr::new("USDC"),
-        margin_summary: HyperliquidMarginSummary {
-            account_value: dec(5_000, 0),
-            ..HyperliquidMarginSummary::default()
-        },
-        ..HyperliquidPerpetualState::default()
-    });
+    st_sub.perp_state = Some(btc_long_perp_state(5_000, 1, 50_000));
     engine.upsert_wallet_state(st_sub);
 
-    let bundle_agg = engine.compute_scope_aggregate(&ActiveScope::Bundle { bundle_id: bid }, &book);
+    assert_eq!(engine.account_slot_count(), 2);
+    let bundle_agg = engine.bundle_aggregate(&bid).unwrap();
     assert_eq!(bundle_agg.wallet_count, 2);
     assert!((bundle_agg.total_equity - 15_000.0).abs() < 1e-6);
 
-    let merged_agg = engine.compute_scope_aggregate(
-        &ActiveScope::Wallet {
-            address: master,
-            sub_account: None,
-            merge_sub_accounts: true,
-        },
-        &book,
+    let _ = engine.on_fast_asset_ctxs(
+        &[HyperliquidAssetContext {
+            listing: perp_key("BTC/USDC:USDC"),
+            mark_price: Some(dec(51_000, 0)),
+            mid_price: None,
+        }],
+        1.0,
+        true,
     );
-    assert_eq!(merged_agg.wallet_count, 2);
-    assert!((merged_agg.total_equity - 15_000.0).abs() < 1e-6);
+    let after_tick = engine.bundle_aggregate(&bid).unwrap();
+    assert!((after_tick.perp_upnl - 1_000.0).abs() < 1e-6);
+}
+
+#[test]
+fn master_projection_respects_bands_intra_band_sort_filter_and_sub_expand() {
+    let mut engine = WalletEngine::new();
+    let book = AddressBookDocument {
+        schema_version: 1,
+        wallets: vec![
+            WalletEntry {
+                address: addr(1),
+                alias: SmolStr::new("Beta"),
+                note: SmolStr::default(),
+                tags: vec![SmolStr::new("mm")],
+                color_slot: 0,
+                pinned: true,
+                stream_mode: WalletStreamMode::RealtimeWs,
+                alerts_enabled: true,
+                created_at_ms: 0,
+            },
+            WalletEntry {
+                address: addr(2),
+                alias: SmolStr::new("Alpha"),
+                note: SmolStr::default(),
+                tags: vec![SmolStr::new("mm")],
+                color_slot: 1,
+                pinned: true,
+                stream_mode: WalletStreamMode::RealtimeWs,
+                alerts_enabled: true,
+                created_at_ms: 0,
+            },
+            WalletEntry {
+                address: addr(3),
+                alias: SmolStr::new("Gamma"),
+                note: SmolStr::default(),
+                tags: vec![SmolStr::new("arb")],
+                color_slot: 2,
+                pinned: false,
+                stream_mode: WalletStreamMode::RestPoll,
+                alerts_enabled: true,
+                created_at_ms: 0,
+            },
+        ],
+        bundles: vec![WalletBundle {
+            id: BundleId::new_static("desk"),
+            name: SmolStr::new("MM Desk"),
+            color_slot: 0,
+            pinned: true,
+            members: vec![addr(1), addr(2)],
+            include_sub_accounts: false,
+        }],
+    };
+    engine.sync_address_book(&book);
+
+    let mut w1 = WalletAccountState::new(addr(1));
+    w1.perp_state = Some(btc_long_perp_state(100_000, 1, 50_000));
+    w1.sub_accounts = vec![HyperliquidSubAccount {
+        name: SmolStr::new("Sub A"),
+        sub_account_user: addr(9),
+        master: addr(1),
+        clearinghouse_state: HyperliquidPerpetualState::default(),
+        spot_state: HyperliquidSpotState::default(),
+    }];
+    engine.upsert_wallet_state(w1);
+
+    let mut w2 = WalletAccountState::new(addr(2));
+    w2.perp_state = Some(btc_long_perp_state(20_000, 1, 50_000));
+    engine.upsert_wallet_state(w2);
+
+    let mut w3 = WalletAccountState::new(addr(3));
+    w3.perp_state = Some(btc_long_perp_state(500_000, 1, 50_000));
+    engine.upsert_wallet_state(w3);
+
+    let mut expanded = AHashSet::new();
+    expanded.insert(addr(1));
+    let mut proj = MasterProjection::default();
+    engine.project_master(
+        &MasterProjectionQuery {
+            book: &book,
+            sort_col: Some(MasterSortColumn::Equity),
+            sort_dir: SortDirection::Desc,
+            tag_filter: None,
+            search_query: "",
+            bundles_collapsed: false,
+            wallets_collapsed: false,
+            expanded_subs: Some(&expanded),
+            include_section_headers: true,
+        },
+        &mut proj,
+    );
+
+    assert_eq!(proj.total_matching_bundles, 1);
+    assert_eq!(proj.total_matching_wallets, 3);
+    assert_eq!(proj.pinned_wallet_count, 2);
+    assert_eq!(
+        proj.rows[0],
+        MasterRowRef::SectionHeader {
+            category: MasterCategory::Bundles,
+            count: 1,
+            collapsed: false,
+        }
+    );
+    assert!(matches!(
+        proj.rows[1],
+        MasterRowRef::Bundle {
+            bundle_idx: 0,
+            pinned: true
+        }
+    ));
+    assert!(matches!(
+        proj.rows[2],
+        MasterRowRef::SectionHeader {
+            category: MasterCategory::Wallets,
+            count: 3,
+            collapsed: false,
+        }
+    ));
+    assert!(matches!(
+        proj.rows[3],
+        MasterRowRef::Wallet {
+            wallet_idx: 0,
+            pinned: true,
+            expanded: true,
+            ..
+        }
+    ));
+    assert!(
+        matches!(proj.rows[4], MasterRowRef::SubAccount { parent, sub, .. } if parent == addr(1) && sub == addr(9))
+    );
+    assert!(matches!(
+        proj.rows[5],
+        MasterRowRef::Wallet {
+            wallet_idx: 1,
+            pinned: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        proj.rows[6],
+        MasterRowRef::Wallet {
+            wallet_idx: 2,
+            pinned: false,
+            ..
+        }
+    ));
+
+    engine.project_master(
+        &MasterProjectionQuery {
+            book: &book,
+            sort_col: None,
+            sort_dir: SortDirection::Desc,
+            tag_filter: Some("mm"),
+            search_query: "",
+            bundles_collapsed: false,
+            wallets_collapsed: false,
+            expanded_subs: None,
+            include_section_headers: true,
+        },
+        &mut proj,
+    );
+    assert_eq!(proj.total_matching_bundles, 1);
+    assert_eq!(proj.total_matching_wallets, 2);
+}
+
+#[test]
+fn cold_history_borrow_collects_fills_without_storing_in_account_state() {
+    let mut engine = WalletEngine::new();
+    let book = AddressBookDocument {
+        schema_version: 1,
+        wallets: vec![WalletEntry {
+            address: addr(1),
+            alias: SmolStr::new("Trader"),
+            note: SmolStr::default(),
+            tags: Vec::new(),
+            color_slot: 0,
+            pinned: false,
+            stream_mode: WalletStreamMode::RealtimeWs,
+            alerts_enabled: true,
+            created_at_ms: 0,
+        }],
+        bundles: Vec::new(),
+    };
+    engine.sync_address_book(&book);
+
+    let mut histories: AHashMap<EvmAddress, WalletHistoryState> = AHashMap::new();
+    let mut h = WalletHistoryState::default();
+    h.merge_fills(
+        vec![HyperliquidUserFill {
+            address: addr(1),
+            listing: perp_key("BTC/USDC:USDC"),
+            tid: 11,
+            oid: 22,
+            hash: None,
+            timestamp: UnixMillis::new(1_700_000_000_000).unwrap(),
+            side: TradeSide::Buy,
+            quantity: dec(2, 0),
+            price: dec(50_000, 0),
+            start_position: Decimal::ZERO,
+            closed_pnl: dec(100, 0),
+            fee: dec(5, 0),
+            fee_token: SmolStr::new("USDC"),
+            builder_fee: None,
+            twap_id: None,
+            crossed: true,
+            liquidation: None,
+            direction: None,
+        }],
+        1_700_000_000_000,
+    );
+    histories.insert(addr(1), h);
+
+    let rows = engine.collect_fill_rows(
+        &DetailTarget::Wallet { address: addr(1) },
+        &book,
+        &histories,
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].coin.as_str(), "BTC");
+    assert!((rows[0].notional_usd - 100_000.0).abs() < 1e-6);
 }
 
 #[test]
@@ -331,20 +661,21 @@ fn hover_frozen_projection_and_dust_filter_and_ascii_search() {
         ..HyperliquidSpotState::default()
     });
     engine.upsert_wallet_state(st);
+    let target = DetailTarget::Wallet { address: addr(1) };
     assert_eq!(
         engine
-            .collect_spot_rows(&ActiveScope::AllWallets, &book, DustFilter::Off)
+            .collect_spot_rows(&target, &book, DustFilter::Off)
             .len(),
         2
     );
     assert_eq!(
         engine
-            .collect_spot_rows(&ActiveScope::AllWallets, &book, DustFilter::Usd1)
+            .collect_spot_rows(&target, &book, DustFilter::Usd1)
             .len(),
         1
     );
 
-    let perps = engine.collect_perp_rows(&ActiveScope::AllWallets, &book, None);
+    let perps = engine.collect_perp_rows(&target, &book, None);
     let sorted = WalletEngine::sort_perp_rows(
         &perps,
         SortSpec {
@@ -492,16 +823,17 @@ proptest! {
         let mut expected_metrics = Vec::new();
         for i in 1..=4u8 {
             let st = engine.state(addr(i)).unwrap();
+            let m = engine.account_metrics(addr(i)).unwrap();
             let exact = compute_wallet_metrics(st, &price_fn, &funding_fn);
-            prop_assert!((st.metrics.total_equity - exact.total_equity).abs() <= 1e-6);
-            prop_assert!((st.metrics.perp_upnl - exact.perp_upnl).abs() <= 1e-6);
-            prop_assert!((st.metrics.spot_upnl - exact.spot_upnl).abs() <= 1e-6);
-            prop_assert!((st.metrics.total_upnl - exact.total_upnl).abs() <= 1e-6);
-            prop_assert!((st.metrics.gross_exposure - exact.gross_exposure).abs() <= 1e-6);
-            prop_assert!((st.metrics.net_exposure - exact.net_exposure).abs() <= 1e-6);
+            prop_assert!((m.total_equity - exact.total_equity).abs() <= 1e-6);
+            prop_assert!((m.perp_upnl - exact.perp_upnl).abs() <= 1e-6);
+            prop_assert!((m.spot_upnl - exact.spot_upnl).abs() <= 1e-6);
+            prop_assert!((m.total_upnl - exact.total_upnl).abs() <= 1e-6);
+            prop_assert!((m.gross_exposure - exact.gross_exposure).abs() <= 1e-6);
+            prop_assert!((m.net_exposure - exact.net_exposure).abs() <= 1e-6);
             expected_metrics.push(exact);
         }
-        let expected_agg = aggregate_wallet_metrics(expected_metrics.iter(), false, false);
+        let expected_agg = aggregate_wallet_metrics(expected_metrics.iter());
         let actual_agg = engine.all_wallets_aggregate();
         prop_assert!((actual_agg.total_equity - expected_agg.total_equity).abs() <= 1e-5);
         prop_assert!((actual_agg.total_upnl - expected_agg.total_upnl).abs() <= 1e-5);

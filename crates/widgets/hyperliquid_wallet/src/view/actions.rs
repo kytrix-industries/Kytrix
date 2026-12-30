@@ -6,26 +6,26 @@ use std::{
 use data_core::address::{EvmAddress, EvmTxHash};
 use market_model::instrument::ListingKey;
 use smol_str::SmolStr;
-use ui::{math::LogicalPoint, runtime::types::Dispatcher};
+use ui::{controls::card_grid::CardGridDragEvent, math::LogicalPoint, runtime::types::Dispatcher};
 
 use crate::{
-    address_book::BundleId,
+    address_book::{BundleId, ReorderPlacement},
     config::{
         ActivitySubTab, AnalyticsRange, AnalyticsScopeMode, AnalyticsSeriesMode, DomainTab,
         DustFilter, HistoryWindow, OrdersSubTab, OverviewViewMode, PositionsSubTab,
     },
-    model::RowKey,
+    engine::MasterCategory,
+    model::{DetailTarget, MasterSortColumn, RowKey},
     view::modals::PendingDeleteTarget,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WalletRenderCounters {
     pub header_rebuilds: u64,
-    pub sidebar_rebuilds: u64,
+    pub left_list_rebuilds: u64,
     pub toolbar_rebuilds: u64,
-    pub kpi_rebuilds: u64,
-    pub overview_table_rebuilds: u64,
-    pub overview_card_rebuilds: u64,
+    pub master_table_rebuilds: u64,
+    pub master_cards_rebuilds: u64,
     pub table_rebuilds: u64,
     pub analytics_rebuilds: u64,
     pub chart_base_rebuilds: u64,
@@ -40,11 +40,10 @@ impl WalletRenderCounters {
     pub const fn zero() -> Self {
         Self {
             header_rebuilds: 0,
-            sidebar_rebuilds: 0,
+            left_list_rebuilds: 0,
             toolbar_rebuilds: 0,
-            kpi_rebuilds: 0,
-            overview_table_rebuilds: 0,
-            overview_card_rebuilds: 0,
+            master_table_rebuilds: 0,
+            master_cards_rebuilds: 0,
             table_rebuilds: 0,
             analytics_rebuilds: 0,
             chart_base_rebuilds: 0,
@@ -85,40 +84,54 @@ pub fn push_action(actions: &ActionSink, dispatcher: &Dispatcher, action: ViewAc
     dispatcher.wake();
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MasterCardKey {
+    Bundle(RowKey),
+    Wallet(EvmAddress),
+}
+
 #[derive(Clone, Debug)]
 pub enum ViewAction {
-    SelectDomainTab(DomainTab),
     BodyResized {
         width: f32,
         height: f32,
     },
-    ToggleSidebarCollapsed,
-    SidebarSearchChanged(SmolStr),
-    SelectScopeCombobox(Option<usize>),
-    ClickSidebarBundle(BundleId),
-    ClickSidebarWallet(EvmAddress),
-    ClickSidebarSubAccount {
-        master: EvmAddress,
-        sub: EvmAddress,
-    },
-    ToggleSubAccountsExpand(EvmAddress),
-    ToggleMergeSubAccounts(EvmAddress),
-    OpenSidebarWalletMenu {
-        address: EvmAddress,
-        pos: LogicalPoint,
-    },
-    OpenSidebarBundleMenu {
-        bundle_id: BundleId,
-        pos: LogicalPoint,
-    },
-    SidebarScrollDelta(f32),
-    SidebarScrollTo(f32),
-    SidebarViewportResized {
-        height: f32,
-    },
+    OpenDetail(DetailTarget),
+    CloseDetail,
+    SelectDomainTab(DomainTab),
+    SelectTargetCombobox(Option<usize>),
+    LeftListSearchChanged(SmolStr),
+    LeftListScrollTo(f32),
+    MasterSearchChanged(SmolStr),
     SetOverviewViewMode(OverviewViewMode),
     SetTagFilter(Option<SmolStr>),
-    SetOverviewSort(u8),
+    SetMasterSort(Option<MasterSortColumn>),
+    CycleMasterSort(MasterSortColumn),
+    ToggleMasterCategoryCollapsed(MasterCategory),
+    ToggleSubExpand(EvmAddress),
+    ReorderInBand {
+        target: DetailTarget,
+        anchor: DetailTarget,
+        placement: ReorderPlacement,
+    },
+    OpenContextMenu {
+        target: DetailTarget,
+        pos: LogicalPoint,
+    },
+    MasterScrollTo(f32),
+    MasterTableViewportResized,
+    MasterCardsViewportResized,
+    MasterCardDrag(CardGridDragEvent<MasterCardKey>),
+    MasterHoverChange {
+        target: Option<DetailTarget>,
+        point: Option<LogicalPoint>,
+    },
+    MasterHoverMove {
+        target: DetailTarget,
+        point: LogicalPoint,
+    },
+    ToggleMasterFilterPopover,
+    MasterFilterPopoverDismissed,
     SetPositionsSubTab(PositionsSubTab),
     SetDexFilter(Option<SmolStr>),
     SetDustFilter(DustFilter),
@@ -131,29 +144,15 @@ pub enum ViewAction {
     SetAnalyticsSeries(AnalyticsSeriesMode),
     SetAnalyticsScope(AnalyticsScopeMode),
     ToggleAnalyticsDrawdown,
-    ExportCsv,
     ToggleOverflowPopover,
     OverflowPopoverDismissed,
     ToggleAlertsPopover,
     AlertsPopoverDismissed,
-    TogglePrivacy,
     ConnectHyperliquid,
     OpenConnections,
+    RetryTarget(DetailTarget),
     RetryWallet(EvmAddress),
     RetryAllFailed,
-    InspectWallet(EvmAddress),
-    OverviewScrollTo(f32),
-    OverviewViewportResized {
-        width: f32,
-        height: f32,
-    },
-    OverviewCurveHover {
-        local_x: f32,
-        local_y: f32,
-        screen_pos: LogicalPoint,
-    },
-    OverviewCurveLeave,
-    OverviewTopPosClick(ListingKey),
     TableSortColumn(u8),
     TableScrollYTo(f32),
     TableScrollXTo(f32),

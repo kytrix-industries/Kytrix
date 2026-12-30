@@ -4,12 +4,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ahash::AHashMap;
 use data_core::{
     address::{EvmAddress, EvmTxHash},
     decimal::{Decimal, parse_decimal},
     time::UnixMillis,
 };
-use i18n::{locale::Locale, translate::Translate};
 use market_model::{
     error::VenueLoadState,
     hyperliquid::{
@@ -19,9 +19,9 @@ use market_model::{
         HyperliquidMarginMode, HyperliquidMarginSummary, HyperliquidPage,
         HyperliquidPerpetualPosition, HyperliquidPerpetualState, HyperliquidPortfolio,
         HyperliquidPortfolioPeriod, HyperliquidPortfolioPoint, HyperliquidPortfolioSeries,
-        HyperliquidSpotBalance, HyperliquidSpotState, HyperliquidTransferDirection,
-        HyperliquidUserAbstraction, HyperliquidUserFill, HyperliquidUserRole,
-        HyperliquidVaultEquity, HyperliquidWalletUpdate,
+        HyperliquidSpotBalance, HyperliquidSpotState, HyperliquidSubAccount,
+        HyperliquidTransferDirection, HyperliquidUserAbstraction, HyperliquidUserFill,
+        HyperliquidUserRole, HyperliquidVaultEquity, HyperliquidWalletUpdate,
     },
     instrument::ListingKey,
     market::{PerpMarketSnapshot, PositionSide, TradeSide},
@@ -36,10 +36,11 @@ use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
     event::{InputKind, Modifiers, ScrollDelta, ScrollPhase},
-    headless::{HeadlessBackend, dump_dom_nodes, node_effective_screen_rect},
+    headless::{HeadlessBackend, dump_dom_nodes, effective_opacity, node_effective_screen_rect},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     perf::PerfSuite,
     theme::Theme,
+    tree::NodeId,
 };
 use widget::{
     headless::harness::WidgetHarness,
@@ -54,13 +55,12 @@ use widget_hyperliquid_wallet::{
     analytics::{compute_exposure_risk, compute_portfolio_analytics},
     clock::{ManualWalletClock, WalletClock},
     config::{
-        ActiveScope, ActivitySubTab, AnalyticsRange, AnalyticsScopeMode, DomainTab,
-        HyperliquidWalletConfig, SortDirection,
+        ActivitySubTab, AnalyticsRange, AnalyticsScopeMode, HistoryWindow, HyperliquidWalletConfig,
+        SortDirection,
     },
     coordinator::{CoordinatorConfig, CoordinatorSources, HyperliquidWalletCoordinator},
     engine::{ProjectionScratch, SortKey, WalletEngine, ascii_contains_ignore_case},
-    format::export_csv,
-    model::WalletAccountState,
+    model::{DetailTarget, WalletAccountState, WalletHistoryState},
     scene::{
         SceneScratch, build_coin_net_pnl_chart, build_daily_net_pnl_chart, build_drawdown_chart,
         build_equity_pnl_chart, build_exposure_chart_data,
@@ -87,6 +87,15 @@ fn addr(n: u8) -> EvmAddress {
     b[0] = 0xa1;
     b[18] = n.wrapping_mul(11);
     b[19] = n;
+    EvmAddress::from_bytes(b)
+}
+
+fn sub_addr(master_idx: u8, sub_idx: u8) -> EvmAddress {
+    let mut b = [0u8; 20];
+    b[0] = 0x5b;
+    b[17] = master_idx;
+    b[18] = 0xee;
+    b[19] = sub_idx;
     EvmAddress::from_bytes(b)
 }
 
@@ -223,7 +232,11 @@ fn make_portfolio_500(base_eq: f64) -> HyperliquidPortfolio {
     }
 }
 
-fn make_2k_fills(address: EvmAddress) -> Vec<HyperliquidUserFill> {
+fn make_2k_fills_with_offset(
+    address: EvmAddress,
+    tid_base: u64,
+    time_shift_ms: i64,
+) -> Vec<HyperliquidUserFill> {
     let mut fills = Vec::with_capacity(2_000);
     for i in 0..2_000usize {
         let coin = COINS_20[i % COINS_20.len()];
@@ -243,10 +256,13 @@ fn make_2k_fills(address: EvmAddress) -> Vec<HyperliquidUserFill> {
         fills.push(HyperliquidUserFill {
             address,
             listing: perp_listing(coin),
-            tid: 100_000 + i as u64,
-            oid: 200_000 + i as u64,
-            hash: Some(tx_hash(100_000 + i as u64)),
-            timestamp: ts(BASE_NOW_MS - day * 86_400_000 - ((i % 24) as i64) * 600_000),
+            tid: tid_base + i as u64,
+            oid: tid_base + 100_000 + i as u64,
+            hash: Some(tx_hash(tid_base + i as u64)),
+            timestamp: ts(BASE_NOW_MS
+                - time_shift_ms
+                - day * 86_400_000
+                - ((i % 24) as i64) * 600_000),
             side: if i % 2 == 0 {
                 TradeSide::Sell
             } else {
@@ -270,6 +286,10 @@ fn make_2k_fills(address: EvmAddress) -> Vec<HyperliquidUserFill> {
         });
     }
     fills
+}
+
+fn make_2k_fills(address: EvmAddress) -> Vec<HyperliquidUserFill> {
+    make_2k_fills_with_offset(address, 100_000, 0)
 }
 
 fn make_funding_events(address: EvmAddress) -> Vec<HyperliquidFundingEvent> {
@@ -499,6 +519,64 @@ fn build_50_wallet_hub() -> Arc<InMemoryMarketHub> {
         );
         st.hl_user_roles.insert(a, Ok(HyperliquidUserRole::User));
         if i == 1 {
+            st.hl_sub_accounts.insert(
+                a,
+                Ok(vec![
+                    HyperliquidSubAccount {
+                        name: SmolStr::new_static("Basis Sub"),
+                        sub_account_user: sub_addr(1, 1),
+                        master: a,
+                        clearinghouse_state: HyperliquidPerpetualState {
+                            collateral_token: SmolStr::new_static("USDC"),
+                            margin_summary: HyperliquidMarginSummary {
+                                account_value: dec(45_000.0),
+                                total_ntl_pos: dec(90_000.0),
+                                total_raw_usd: dec(45_000.0),
+                                total_margin_used: dec(9_000.0),
+                            },
+                            withdrawable: dec(36_000.0),
+                            positions: vec![HyperliquidPerpetualPosition {
+                                listing: perp_listing("BTC"),
+                                dex: None,
+                                size: dec(0.5),
+                                side: PositionSide::Long,
+                                entry_price: Some(dec(93_000.0)),
+                                mark_price: Some(dec(95_000.0)),
+                                liquidation_price: Some(dec(70_000.0)),
+                                position_value: Some(dec(47_500.0)),
+                                unrealized_pnl: dec(1_000.0),
+                                margin: Some(dec(4_750.0)),
+                                funding_all_time: Some(dec(12.0)),
+                                funding_since_open: dec(-3.0),
+                                funding_since_change: None,
+                                leverage: Some(HyperliquidLeverage {
+                                    mode: HyperliquidMarginMode::Cross,
+                                    value: 10,
+                                    raw_usd: None,
+                                }),
+                                return_on_equity: Some(dec(0.21)),
+                                max_leverage: Some(50),
+                            }],
+                            ..HyperliquidPerpetualState::default()
+                        },
+                        spot_state: HyperliquidSpotState::default(),
+                    },
+                    HyperliquidSubAccount {
+                        name: SmolStr::new_static("Hedge Sub"),
+                        sub_account_user: sub_addr(1, 2),
+                        master: a,
+                        clearinghouse_state: HyperliquidPerpetualState {
+                            collateral_token: SmolStr::new_static("USDC"),
+                            margin_summary: HyperliquidMarginSummary {
+                                account_value: dec(20_000.0),
+                                ..HyperliquidMarginSummary::default()
+                            },
+                            ..HyperliquidPerpetualState::default()
+                        },
+                        spot_state: HyperliquidSpotState::default(),
+                    },
+                ]),
+            );
             st.hl_portfolios.insert(a, Ok(make_portfolio_500(eq)));
             st.hl_user_fills.insert(
                 a,
@@ -553,6 +631,44 @@ fn hl_widget<'a>(h: &'a WidgetHarness, pane: &PaneId) -> &'a HyperliquidWalletWi
         .stage()
         .pane_widget_ref::<HyperliquidWalletWidget>(pane)
         .expect("HyperliquidWalletWidget")
+}
+
+fn node_is_descendant_of(window: &ui::app::Window, mut node: NodeId, ancestor: NodeId) -> bool {
+    while let Some(parent) = window.parent(node) {
+        if parent == ancestor {
+            return true;
+        }
+        node = parent;
+    }
+    false
+}
+
+fn find_row_click_point(h: &WidgetHarness, host: NodeId, label: &str) -> (f32, f32) {
+    let node = dump_dom_nodes(h.window())
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_label.as_deref() == Some(label)
+                && effective_opacity(h.window(), n.id) > 0.5
+                && node_is_descendant_of(h.window(), n.id, host)
+                && node_effective_screen_rect(h.window(), n.id)
+                    .is_some_and(|r| r.origin.y.0 > -500.0 && r.size.width.0 > 10.0)
+        })
+        .unwrap_or_else(|| panic!("row {label:?} not found under {host:?}"));
+    let r = node_effective_screen_rect(h.window(), node.id).expect("row effective rect");
+    (r.origin.x.0 + 48.0, r.origin.y.0 + r.size.height.0 * 0.5)
+}
+
+fn open_desk01_detail(h: &mut WidgetHarness, tab: Option<&str>) {
+    let pane = h.primary_pane.clone();
+    let mt_host = hl_widget(h, &pane).shell().master_table_host();
+    let (x, y) = find_row_click_point(h, mt_host, "Desk 01");
+    h.click(x, y);
+    h.pump_until_idle(40);
+    if let Some(tab_lbl) = tab {
+        h.click_a11y(accesskit::Role::Tab, tab_lbl);
+        h.pump_until_idle(40);
+    }
 }
 
 fn mount_bench_harness(
@@ -641,10 +757,7 @@ fn mount_bench_harness(
         }
         coord_init.fetch_wallet_tier2(addr(1)).await;
         coord_init
-            .ensure_history_window(
-                addr(1),
-                widget_hyperliquid_wallet::config::HistoryWindow::D30,
-            )
+            .ensure_history_window(addr(1), HistoryWindow::D30)
             .await;
     });
     coord.inject_fast_contexts(fast_tick_batch(0));
@@ -663,6 +776,7 @@ fn run_suite() {
 
     let mut engine = WalletEngine::new();
     engine.sync_address_book(&doc);
+    let mut histories: AHashMap<EvmAddress, WalletHistoryState> = AHashMap::new();
     let hub_st = hub.state.read();
     if let Some(Ok(snaps)) = hub_st.all_perp_snapshots.get(&core_perp_route()) {
         engine.set_funding_snapshots(snaps);
@@ -687,16 +801,24 @@ fn run_suite() {
         if let Some(Ok(port)) = hub_st.hl_portfolios.get(&w.address) {
             ws.portfolio = Some(port.clone());
         }
-        if let Some(Ok(f)) = hub_st.hl_user_fills.get(&w.address) {
-            ws.fills = f.items.clone();
-        }
-        if let Some(Ok(fu)) = hub_st.hl_fundings.get(&w.address) {
-            ws.funding = fu.items.clone();
-        }
-        if let Some(Ok(le)) = hub_st.hl_user_ledger.get(&w.address) {
-            ws.ledger = le.items.clone();
+        if let Some(Ok(subs)) = hub_st.hl_sub_accounts.get(&w.address) {
+            ws.sub_accounts = subs.clone();
         }
         engine.upsert_wallet_state(ws);
+
+        let mut hs = WalletHistoryState::default();
+        if let Some(Ok(f)) = hub_st.hl_user_fills.get(&w.address) {
+            hs.merge_fills(f.items.clone(), BASE_NOW_MS);
+        }
+        if let Some(Ok(fu)) = hub_st.hl_fundings.get(&w.address) {
+            hs.merge_funding(fu.items.clone(), BASE_NOW_MS);
+        }
+        if let Some(Ok(le)) = hub_st.hl_user_ledger.get(&w.address) {
+            hs.merge_ledger(le.items.clone(), BASE_NOW_MS);
+        }
+        if !hs.fills.is_empty() || !hs.funding.is_empty() || !hs.ledger.is_empty() {
+            histories.insert(w.address, hs);
+        }
     }
     drop(hub_st);
 
@@ -732,19 +854,18 @@ fn run_suite() {
     );
 
     let w1_state = engine.state(addr(1)).expect("w1 state").clone();
+    let w1_hist = histories.get(&addr(1)).expect("w1 hist");
     let price_fn = |k: &str| engine.mark_price(k);
     suite.measure_batched_us("hl_portfolio_analytics_2k_fills_us", 10, 21, 450.0, || {
         let pa = compute_portfolio_analytics(
-            &w1_state.fills,
-            &w1_state.funding,
-            &w1_state.ledger,
+            &w1_hist.fills,
+            &w1_hist.funding,
+            &w1_hist.ledger,
             w1_state.portfolio.as_ref(),
             AnalyticsRange::Month,
             AnalyticsScopeMode::TotalAccount,
             BASE_NOW_MS,
             &price_fn,
-            false,
-            false,
         );
         let carry = w1_state.metrics.carry_24h_usd;
         black_box((
@@ -756,16 +877,14 @@ fn run_suite() {
     });
 
     let pa_fixture = compute_portfolio_analytics(
-        &w1_state.fills,
-        &w1_state.funding,
-        &w1_state.ledger,
+        &w1_hist.fills,
+        &w1_hist.funding,
+        &w1_hist.ledger,
         w1_state.portfolio.as_ref(),
         AnalyticsRange::Month,
         AnalyticsScopeMode::TotalAccount,
         BASE_NOW_MS,
         &price_fn,
-        false,
-        false,
     );
     let exp_fixture = compute_exposure_risk([&w1_state], &price_fn);
     let mut scene_scratch = SceneScratch::default();
@@ -775,7 +894,6 @@ fn run_suite() {
             480.0,
             176.0,
             &theme.palette,
-            false,
             false,
             UtcOffset::UTC,
             &mut scene_scratch,
@@ -788,13 +906,12 @@ fn run_suite() {
             UtcOffset::UTC,
             &mut scene_scratch,
         );
-        let c2 = build_exposure_chart_data(&exp_fixture, false);
+        let c2 = build_exposure_chart_data(&exp_fixture);
         let c3 = build_daily_net_pnl_chart(
             &pa_fixture.daily_pnl,
             480.0,
             164.0,
             &theme.palette,
-            false,
             UtcOffset::UTC,
             &mut scene_scratch,
         );
@@ -804,7 +921,6 @@ fn run_suite() {
             480.0,
             164.0,
             &theme.palette,
-            false,
             &mut scene_scratch,
         );
         black_box((
@@ -817,14 +933,8 @@ fn run_suite() {
         ));
     });
 
-    let fill_rows = engine.collect_fill_rows(
-        &ActiveScope::Wallet {
-            address: addr(1),
-            sub_account: None,
-            merge_sub_accounts: false,
-        },
-        &doc,
-    );
+    let fill_rows =
+        engine.collect_fill_rows(&DetailTarget::Wallet { address: addr(1) }, &doc, &histories);
     assert_eq!(fill_rows.len(), 2_000);
     let mut proj_scratch = ProjectionScratch::new();
     suite.measure_batched_us("hl_table_2k_sort_filter_us", 10, 21, 250.0, || {
@@ -839,68 +949,61 @@ fn run_suite() {
         black_box(projected.len());
     });
 
-    let b0_id = doc.bundles[0].id.clone();
-    let b0_scope = ActiveScope::Bundle { bundle_id: b0_id };
+    let bundle_targets: Vec<DetailTarget> = doc
+        .bundles
+        .iter()
+        .map(|b| DetailTarget::Bundle(b.id.clone()))
+        .collect();
     suite.measure_batched_us("hl_bundle_rollup_50_wallets_us", 20, 25, 120.0, || {
-        let bundle_summary = engine.compute_scope_aggregate(&b0_scope, &doc);
-        let all_summary = engine.compute_scope_aggregate(&ActiveScope::AllWallets, &doc);
-        black_box((bundle_summary.total_equity, all_summary.total_equity));
+        let mut total = 0.0;
+        for target in &bundle_targets {
+            total += engine.compute_target_aggregate(target, &doc).total_equity;
+        }
+        black_box(total);
     });
 
-    let tr = Translate::new(i18n_locales::catalog::embedded(), Locale::En);
-    let csv_headers = [
-        tr.text("widget.hyperliquid_wallet.activity.time"),
-        tr.text("widget.hyperliquid_wallet.activity.coin"),
-        tr.text("widget.hyperliquid_wallet.activity.price"),
-        tr.text("widget.hyperliquid_wallet.activity.size"),
-        tr.text("widget.hyperliquid_wallet.activity.notional"),
-        tr.text("widget.hyperliquid_wallet.activity.closed_pnl"),
-    ];
-    let hdr_refs: Vec<&str> = csv_headers.iter().map(SmolStr::as_str).collect();
-    let csv_rows: Vec<Vec<SmolStr>> = fill_rows
-        .iter()
-        .map(|r| {
-            vec![
-                format_smolstr!("{}", r.timestamp.as_i64()),
-                r.coin.clone(),
-                format_smolstr!("{:.2}", r.price),
-                format_smolstr!("{:.4}", r.size),
-                format_smolstr!("{:.2}", r.notional_usd),
-                format_smolstr!("{:.2}", r.closed_pnl_usd),
-            ]
-        })
-        .collect();
-    suite.measure_batched_us("hl_csv_export_2k_rows_us", 8, 17, 350.0, || {
-        let csv = export_csv(&hdr_refs, &csv_rows);
-        black_box(csv.len());
+    let base_hist = w1_hist.clone();
+    let incoming_template = make_2k_fills_with_offset(addr(1), 101_000, 15 * 86_400_000);
+    let mut merge_state = (WalletHistoryState::default(), Vec::new());
+    suite.measure_probe_us("hl_history_incremental_merge_2k_us", 300.0, || {
+        sample_probe_median(
+            6,
+            25,
+            &mut merge_state,
+            |st| {
+                st.0 = base_hist.clone();
+                st.1 = incoming_template.clone();
+            },
+            |st| {
+                let batch = std::mem::take(&mut st.1);
+                let changed = st.0.merge_fills(batch, BASE_NOW_MS);
+                black_box((changed, st.0.fills.len()));
+            },
+        )
     });
 
     let mut f_tick = 10u64;
     let ov_pane = ov_h.primary_pane.clone();
-    suite.measure_probe_us(
-        "hl_fast_price_tick_50_wallets_frame_us",
-        750.0,
-        || {
-            sample_probe_median(
-                4,
-                21,
-                &mut ov_h,
-                |h| {
-                    f_tick += 1;
-                    ov_coord.inject_fast_contexts(fast_tick_batch(f_tick));
-                    let _ = h.host.dispatcher.run_pending();
-                },
-                |h| {
-                    let out = h.pump_frame(16.6);
-                    assert!(
-                        out.did_paint && !out.did_layout,
-                        "hl_fast_price_tick_50_wallets_frame_us expected did_paint && !did_layout, got {out:?}"
-                    );
-                },
-            )
-        },
-    );
-    ov_h.pump_until_idle(30);
+    suite.measure_probe_us("hl_fast_price_tick_50_wallets_frame_us", 750.0, || {
+        sample_probe_median(
+            4,
+            21,
+            &mut ov_h,
+            |h| {
+                f_tick += 1;
+                ov_coord.inject_fast_contexts(fast_tick_batch(f_tick));
+                let _ = h.host.dispatcher.run_pending();
+            },
+            |h| {
+                let out = h.pump_frame(16.6);
+                assert!(
+                    out.did_paint && !out.did_layout,
+                    "hl_fast_price_tick_50_wallets_frame_us expected did_paint && !did_layout, got {out:?}"
+                );
+            },
+        )
+    });
+    ov_h.pump_until_idle(40);
 
     let mut dual_toggle = 0usize;
     let cards_pt = {
@@ -946,11 +1049,13 @@ fn run_suite() {
         },
     );
     ov_h.headless.click(ov_h.win, table_pt.0, table_pt.1);
-    ov_h.pump_until_idle(30);
+    ov_h.pump_until_idle(40);
 
-    let ov_rect = ov_h.rect_of(hl_widget(&ov_h, &ov_pane).shell().overview_host());
-    let ov_sx = ov_rect.origin.x.0 + ov_rect.size.width.0 * 0.5;
-    let ov_sy = ov_rect.origin.y.0 + ov_rect.size.height.0 * 0.5;
+    let mt_rect = ov_h.rect_of(hl_widget(&ov_h, &ov_pane).shell().master_table_host());
+    let mt_sx = mt_rect.origin.x.0 + mt_rect.size.width.0 * 0.5;
+    let mt_sy = mt_rect.origin.y.0 + mt_rect.size.height.0 * 0.5;
+    ov_h.wheel_px(mt_sx, mt_sy, 0.0, 96.0, Modifiers::empty());
+    ov_h.pump_until_idle(75);
     let mut ov_dir = 0usize;
     suite.measure_us(
         "hl_overview_50_wallets_scroll_frame_us",
@@ -959,96 +1064,153 @@ fn run_suite() {
         500.0,
         || {
             ov_dir += 1;
-            let before = hl_widget(&ov_h, &ov_pane).overview().scroll_y();
+            let before = hl_widget(&ov_h, &ov_pane).master_table().scroll_y();
             let dy = if ov_dir.is_multiple_of(2) { -96.0 } else { 96.0 };
             ov_h.headless.inject_input(
                 ov_h.win,
                 InputKind::Scroll {
-                    position: LogicalPoint::new(px(ov_sx), px(ov_sy)),
+                    position: LogicalPoint::new(px(mt_sx), px(mt_sy)),
                     delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(dy))),
                     phase: ScrollPhase::Update,
                     modifiers: Modifiers::empty(),
                 },
             );
             let out = ov_h.pump_frame(16.6);
-            let after = hl_widget(&ov_h, &ov_pane).overview().scroll_y();
+            let after = hl_widget(&ov_h, &ov_pane).master_table().scroll_y();
             assert!(
                 out.did_paint && !out.did_layout && (after - before).abs() > 1.0,
                 "hl_overview_50_wallets_scroll_frame_us expected paint without layout + scroll delta ({before} -> {after}), got {out:?}"
             );
         },
     );
-    ov_h.pump_until_idle(70);
+    ov_h.wheel_px(mt_sx, mt_sy, 0.0, -500.0, Modifiers::empty());
+    ov_h.pump_until_idle(80);
 
-    let collapse_pt = {
-        let n = dump_dom_nodes(ov_h.window())
-            .into_iter()
-            .find(|n| {
-                n.visible
-                    && n.a11y_role == Some(accesskit::Role::Button)
-                    && n.a11y_label.as_deref() == Some("Collapse sidebar")
-            })
-            .expect("Collapse sidebar btn");
-        (n.x + n.width * 0.5, n.y + n.height * 0.5)
-    };
-    ov_h.headless.click(ov_h.win, collapse_pt.0, collapse_pt.1);
-    ov_h.pump_until_idle(25);
-    let expand_pt = {
-        let n = dump_dom_nodes(ov_h.window())
-            .into_iter()
-            .find(|n| {
-                n.visible
-                    && n.a11y_role == Some(accesskit::Role::Button)
-                    && n.a11y_label.as_deref() == Some("Expand sidebar")
-            })
-            .expect("Expand sidebar btn");
-        (n.x + n.width * 0.5, n.y + n.height * 0.5)
-    };
-    ov_h.headless.click(ov_h.win, expand_pt.0, expand_pt.1);
-    ov_h.pump_until_idle(25);
-
-    let mut sb_step = 0usize;
+    ov_h.headless.click(ov_h.win, cards_pt.0, cards_pt.1);
+    ov_h.pump_until_idle(40);
+    let mc_rect = ov_h.rect_of(hl_widget(&ov_h, &ov_pane).shell().master_cards_host());
+    let mc_sx = mc_rect.origin.x.0 + mc_rect.size.width.0 * 0.5;
+    let mc_sy = mc_rect.origin.y.0 + mc_rect.size.height.0 * 0.5;
+    ov_h.wheel_px(mc_sx, mc_sy, 0.0, 320.0, Modifiers::empty());
+    ov_h.pump_until_idle(75);
+    let mut mc_dir = 0usize;
     suite.measure_us(
-        "hl_sidebar_collapse_expand_frame_us",
+        "hl_master_cards_50_wallets_scroll_frame_us",
         4,
         21,
-        1_400.0,
+        500.0,
         || {
-            sb_step += 1;
-            let (x, y) = if sb_step.is_multiple_of(2) {
-                expand_pt
+            mc_dir += 1;
+            let before = hl_widget(&ov_h, &ov_pane).master_cards().scroll_y();
+            let dy = if mc_dir.is_multiple_of(2) { -96.0 } else { 96.0 };
+            ov_h.headless.inject_input(
+                ov_h.win,
+                InputKind::Scroll {
+                    position: LogicalPoint::new(px(mc_sx), px(mc_sy)),
+                    delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(dy))),
+                    phase: ScrollPhase::Update,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = ov_h.pump_frame(16.6);
+            let after = hl_widget(&ov_h, &ov_pane).master_cards().scroll_y();
+            assert!(
+                out.did_paint && !out.did_layout && (after - before).abs() > 1.0,
+                "hl_master_cards_50_wallets_scroll_frame_us expected paint without layout + scroll delta ({before} -> {after}), got {out:?}"
+            );
+        },
+    );
+    ov_h.wheel_px(mc_sx, mc_sy, 0.0, -600.0, Modifiers::empty());
+    ov_h.pump_until_idle(80);
+    ov_h.headless.click(ov_h.win, table_pt.0, table_pt.1);
+    ov_h.pump_until_idle(80);
+
+    let mt_host = hl_widget(&ov_h, &ov_pane).shell().master_table_host();
+    let expand_btn_pt = {
+        let desk1_row = dump_dom_nodes(ov_h.window())
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_label.as_deref() == Some("Desk 01")
+                    && node_is_descendant_of(ov_h.window(), n.id, mt_host)
+            })
+            .expect("Desk 01 row in MasterTable");
+        let btn = dump_dom_nodes(ov_h.window())
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Button)
+                    && n.a11y_label.as_deref() == Some("Expand sub-accounts")
+                    && node_is_descendant_of(ov_h.window(), n.id, desk1_row.id)
+            })
+            .expect("Desk 01 expand sub-accounts button");
+        let r = node_effective_screen_rect(ov_h.window(), btn.id).expect("expand btn rect");
+        (
+            r.origin.x.0 + r.size.width.0 * 0.5,
+            r.origin.y.0 + r.size.height.0 * 0.5,
+        )
+    };
+    suite.measure_us(
+        "hl_master_table_subaccount_expand_frame_us",
+        4,
+        21,
+        1_200.0,
+        || {
+            ov_h.headless
+                .click(ov_h.win, expand_btn_pt.0, expand_btn_pt.1);
+            let out = ov_h.pump_frame(16.6);
+            assert!(
+                out.did_paint,
+                "hl_master_table_subaccount_expand_frame_us expected did_paint, got {out:?}"
+            );
+        },
+    );
+    ov_h.pump_until_idle(30);
+
+    let desk1_open_pt = find_row_click_point(&ov_h, mt_host, "Desk 01");
+    ov_h.click(desk1_open_pt.0, desk1_open_pt.1);
+    ov_h.pump_until_idle(30);
+    let close_r = node_effective_screen_rect(
+        ov_h.window(),
+        hl_widget(&ov_h, &ov_pane).shell().detail_close_btn_node(),
+    )
+    .expect("detail close btn rect");
+    let close_pt = (
+        close_r.origin.x.0 + close_r.size.width.0 * 0.5,
+        close_r.origin.y.0 + close_r.size.height.0 * 0.5,
+    );
+    ov_h.click(close_pt.0, close_pt.1);
+    ov_h.pump_until_idle(30);
+
+    let mut md_step = 0usize;
+    suite.measure_us(
+        "hl_master_detail_open_close_frame_us",
+        4,
+        21,
+        1_800.0,
+        || {
+            md_step += 1;
+            let (x, y) = if md_step.is_multiple_of(2) {
+                close_pt
             } else {
-                collapse_pt
+                desk1_open_pt
             };
             ov_h.headless.click(ov_h.win, x, y);
             let out = ov_h.pump_frame(16.6);
             assert!(
-                out.did_layout && out.did_paint,
-                "hl_sidebar_collapse_expand_frame_us expected did_layout && did_paint, got {out:?}"
+                out.did_paint,
+                "hl_master_detail_open_close_frame_us expected did_paint, got {out:?}"
             );
         },
     );
-    if !hl_widget(&ov_h, &ov_pane).viewport_layout().sidebar_visible {
-        ov_h.headless.click(ov_h.win, expand_pt.0, expand_pt.1);
-        ov_h.pump_until_idle(25);
+    if !hl_widget(&ov_h, &ov_pane).is_detail_open() {
+        ov_h.click(desk1_open_pt.0, desk1_open_pt.1);
+        ov_h.pump_until_idle(35);
     }
 
-    let w1_pt = {
-        let n = dump_dom_nodes(ov_h.window())
-            .into_iter()
-            .find(|n| n.visible && n.a11y_label.as_deref() == Some("Desk 01"))
-            .expect("Desk 01 sidebar row");
-        let r = node_effective_screen_rect(ov_h.window(), n.id).expect("Desk 01 effective rect");
-        (r.origin.x.0 + 28.0, r.origin.y.0 + r.size.height.0 * 0.5)
-    };
-    let w2_pt = {
-        let n = dump_dom_nodes(ov_h.window())
-            .into_iter()
-            .find(|n| n.visible && n.a11y_label.as_deref() == Some("Desk 02"))
-            .expect("Desk 02 sidebar row");
-        let r = node_effective_screen_rect(ov_h.window(), n.id).expect("Desk 02 effective rect");
-        (r.origin.x.0 + 28.0, r.origin.y.0 + r.size.height.0 * 0.5)
-    };
+    let ll_host = hl_widget(&ov_h, &ov_pane).shell().left_list_host();
+    let w1_pt = find_row_click_point(&ov_h, ll_host, "Desk 01");
+    let w2_pt = find_row_click_point(&ov_h, ll_host, "Desk 02");
     assert!((w1_pt.1 - w2_pt.1).abs() > 10.0);
     let mut w_step = 0usize;
     suite.measure_us("hl_wallet_switch_wide_frame_us", 4, 21, 1_200.0, || {
@@ -1065,26 +1227,7 @@ fn run_suite() {
             "hl_wallet_switch_wide_frame_us expected did_paint, got {out:?}"
         );
     });
-    ov_h.pump_until_idle(25);
-
-    let priv_r = node_effective_screen_rect(
-        ov_h.window(),
-        hl_widget(&ov_h, &ov_pane).shell().privacy_btn().root(),
-    )
-    .expect("privacy btn rect");
-    let priv_pt = (
-        priv_r.origin.x.0 + priv_r.size.width.0 * 0.5,
-        priv_r.origin.y.0 + priv_r.size.height.0 * 0.5,
-    );
-    suite.measure_us("hl_privacy_toggle_frame_us", 4, 21, 450.0, || {
-        ov_h.headless.click(ov_h.win, priv_pt.0, priv_pt.1);
-        let out = ov_h.pump_frame(16.6);
-        assert!(
-            out.did_paint && !out.did_layout,
-            "hl_privacy_toggle_frame_us expected did_paint && !did_layout, got {out:?}"
-        );
-    });
-    ov_h.pump_until_idle(25);
+    ov_h.pump_until_idle(30);
 
     let mut rs_step = 0usize;
     suite.measure_us("hl_width_tier_resize_frame_us", 4, 21, 2_200.0, || {
@@ -1107,18 +1250,13 @@ fn run_suite() {
 
     let (mut an_h, an_coord) = mount_bench_harness(
         HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Analytics,
             analytics_show_drawdown: true,
             ..HyperliquidWalletConfig::default()
         },
         Arc::clone(&book),
         Arc::clone(&hub),
     );
+    open_desk01_detail(&mut an_h, Some("Analytics"));
     let an_pane = an_h.primary_pane.clone();
     let eq_host = hl_widget(&an_h, &an_pane).analytics().eq_host();
     let eq_r = node_effective_screen_rect(an_h.window(), eq_host).expect("eq_host rect");
@@ -1179,18 +1317,13 @@ fn run_suite() {
 
     let (mut tbl_h, tbl_coord) = mount_bench_harness(
         HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Activity,
             activity_subtab: ActivitySubTab::Fills,
             ..HyperliquidWalletConfig::default()
         },
         Arc::clone(&book),
         Arc::clone(&hub),
     );
+    open_desk01_detail(&mut tbl_h, Some("Activity"));
     let tbl_pane = tbl_h.primary_pane.clone();
     assert_eq!(hl_widget(&tbl_h, &tbl_pane).table().projected_len(), 2_000);
     let tbl_r = tbl_h.rect_of(hl_widget(&tbl_h, &tbl_pane).shell().table_host());
@@ -1226,13 +1359,13 @@ fn run_suite() {
 
     let (mut feed_h, feed_coord) = mount_bench_harness(
         HyperliquidWalletConfig {
-            active_tab: DomainTab::Activity,
             activity_subtab: ActivitySubTab::LiveFeed,
             ..HyperliquidWalletConfig::default()
         },
         Arc::clone(&book),
         Arc::clone(&hub),
     );
+    open_desk01_detail(&mut feed_h, Some("Activity"));
     let mut feed_tid = 900_000u64;
     let push_feed_batch = |hub_ref: &InMemoryMarketHub, count: usize, tid_ref: &mut u64| {
         let mut batch = Vec::with_capacity(count);
@@ -1285,34 +1418,28 @@ fn run_suite() {
     feed_h.pump_frames(4, 16.6);
     feed_h.pump_until_idle(60);
 
-    suite.measure_probe_us(
-        "hl_live_feed_ingest_50_fills_frame_us",
-        900.0,
-        || {
-            sample_probe_median(
-                2,
-                15,
-                &mut feed_h,
-                |_h| {
-                    let prev_gen = feed_coord.generations().feed_gen;
-                    push_feed_batch(&hub, 50, &mut feed_tid);
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    while feed_coord.generations().feed_gen == prev_gen
-                        && Instant::now() < deadline
-                    {
-                        std::thread::yield_now();
-                    }
-                },
-                |h| {
-                    let out = h.pump_frame(16.6);
-                    assert!(
-                        out.did_paint && !out.did_layout,
-                        "hl_live_feed_ingest_50_fills_frame_us expected did_paint && !did_layout, got {out:?}"
-                    );
-                },
-            )
-        },
-    );
+    suite.measure_probe_us("hl_live_feed_ingest_50_fills_frame_us", 900.0, || {
+        sample_probe_median(
+            2,
+            15,
+            &mut feed_h,
+            |_h| {
+                let prev_gen = feed_coord.generations().feed_gen;
+                push_feed_batch(&hub, 50, &mut feed_tid);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while feed_coord.generations().feed_gen == prev_gen && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+            },
+            |h| {
+                let out = h.pump_frame(16.6);
+                assert!(
+                    out.did_paint && !out.did_layout,
+                    "hl_live_feed_ingest_50_fills_frame_us expected did_paint && !did_layout, got {out:?}"
+                );
+            },
+        )
+    });
     feed_coord.shutdown();
     drop(feed_h);
 

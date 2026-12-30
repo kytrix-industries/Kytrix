@@ -1349,6 +1349,7 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot + 'static> VirtualList<K, R> {
             rendered_start_y: 0.0,
             rendered_end_y: 0.0,
             rendered_vp_h: 0.0,
+            viewport_height_hint: None,
             overlay_layer,
             overlay_state: ListOverlayState::Ready,
             separators: config.separators,
@@ -1680,6 +1681,7 @@ pub struct VirtualListHandle<K: Eq + Hash + Clone, R: RowSlot> {
     rendered_start_y: f32,
     rendered_end_y: f32,
     rendered_vp_h: f32,
+    viewport_height_hint: Option<f32>,
     overlay_layer: NodeId,
     overlay_state: ListOverlayState,
     separators: bool,
@@ -1712,6 +1714,10 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot> VirtualListHandle<K, R> {
         let scale = ctx.window.scale().value();
         let (eff_h, _) = snap_row_height(row_h, scale);
         self.ensure_slots(ctx, count.min(MAX_VIRTUAL_ROW_SLOTS), eff_h);
+    }
+
+    pub fn set_viewport_height_hint(&mut self, height: Option<f32>) {
+        self.viewport_height_hint = height.filter(|h| h.is_finite() && *h > 0.5);
     }
 
     pub(crate) fn set_frozen_pane_width(&mut self, window: &mut Window, width: f32) {
@@ -2193,15 +2199,19 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot> VirtualListHandle<K, R> {
     ) {
         self.last_theme = Arc::clone(&ctx.theme);
         let scale = ctx.window.scale().value();
-        let measured_h = ctx.window.node_screen_rect(self.root).size.height.0;
-        let vp_h = if measured_h.is_finite() && measured_h > 0.5 {
-            measured_h
+        let vp_h = if let Some(hint) = self.viewport_height_hint {
+            hint
         } else {
-            let fallback = ctx.window.viewport().height.0;
-            if fallback.is_finite() && fallback > 0.5 {
-                fallback.min(360.0)
+            let measured_h = ctx.window.node_screen_rect(self.root).size.height.0;
+            if measured_h.is_finite() && measured_h > 0.5 {
+                measured_h
             } else {
-                0.0
+                let fallback = ctx.window.viewport().height.0;
+                if fallback.is_finite() && fallback > 0.5 {
+                    fallback.min(360.0)
+                } else {
+                    0.0
+                }
             }
         };
         {
@@ -2313,15 +2323,19 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot> VirtualListHandle<K, R> {
     ) {
         self.last_theme = Arc::clone(&ctx.theme);
         let scale = ctx.window.scale().value();
-        let measured_h = ctx.window.node_screen_rect(self.root).size.height.0;
-        let vp_h = if measured_h.is_finite() && measured_h > 0.5 {
-            measured_h
+        let vp_h = if let Some(hint) = self.viewport_height_hint {
+            hint
         } else {
-            let fallback = ctx.window.viewport().height.0;
-            if fallback.is_finite() && fallback > 0.5 {
-                fallback.min(360.0)
+            let measured_h = ctx.window.node_screen_rect(self.root).size.height.0;
+            if measured_h.is_finite() && measured_h > 0.5 {
+                measured_h
             } else {
-                0.0
+                let fallback = ctx.window.viewport().height.0;
+                if fallback.is_finite() && fallback > 0.5 {
+                    fallback.min(360.0)
+                } else {
+                    0.0
+                }
             }
         };
         let len = keys.len().min(heights.len());

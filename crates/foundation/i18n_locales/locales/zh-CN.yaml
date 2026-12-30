@@ -1071,7 +1071,6 @@ widget:
       dir_spot_sell: 现货卖出
       direction: 方向
       fee: 手续费
-      fills_truncated_10k: 历史成交触及 10k 上限
       filter_category: 事件类型
       filter_min_notional: 最小金额
       filter_wallet: 钱包
@@ -1091,7 +1090,6 @@ widget:
       ledger_vault_withdraw: 金库取出
       ledger_withdraw: 提现
       notional: 名义额
-      orders_truncated_2k: 历史委托触及 2k 上限
       price: 价格
       roi_cashflow_notice: 收益率已受统计周期内充提划转影响
       size: 数量
@@ -1149,6 +1147,8 @@ widget:
       hover_pnl: 累计盈亏
       long_exposure: 多头敞口
       long_pnl: 多头盈亏
+      ltv: 借贷率 LTV
+      margin_usage: 保证金率
       max_drawdown: 最大回撤
       mode_cum_pnl: 累计盈亏
       mode_equity: 净值
@@ -1175,7 +1175,6 @@ widget:
       downgrade_rest: 降级为 REST 轮询
       edit_wallet: 编辑钱包
       filter_coin: '仅看 %{coin}'
-      merge_subaccounts: 合并主账户与子账户
       open_explorer: 在 Hyperliquid Explorer 打开钱包
       open_tx_explorer: 在 Hyperliquid Explorer 打开交易
       pin_wallet: 置顶
@@ -1183,6 +1182,11 @@ widget:
       retry_wallet: 重试同步
       unpin_wallet: 取消置顶
       upgrade_ws: 升级为实时 WS
+    detail:
+      close_tooltip: 关闭钱包详情
+      empty_bundle_desc: 请在管理弹窗中为此组合添加成员钱包，以查看汇总持仓与绩效分析。
+      empty_bundle_title: 空组合
+      target_placeholder: 选择组合或钱包...
     empty:
       add_wallet_cta: 添加钱包
       loading_history: 正在加载历史数据...
@@ -1219,32 +1223,6 @@ widget:
       retry_failed_count_one: '重试 %{count} 个失败钱包'
       retry_wallet: 重试
       wallet_limit_reached: '已达到 %{limit} 个监控钱包上限'
-    kpi:
-      eff_leverage: 有效杠杆
-      fee_tier: 费率等级
-      funding_carry_24h: 预计 24h 资金费
-      funding_carry_hourly: 预计 1h 资金费
-      leverage_fmt: '%{value}x'
-      long_short_bias: 多空偏向
-      ltv: 借贷率 LTV
-      margin_usage: 保证金率
-      mode_portfolio_margin: 组合保证金
-      mode_standard: 标准账户
-      mode_unified: 统一账户
-      perp_equity: 永续净值
-      perp_upnl: 永续浮盈
-      role_agent: 代理地址
-      role_missing: 未激活地址
-      role_subaccount: 子账户
-      role_user: 主账户
-      role_vault: 金库账户
-      spot_equity: 现货净值
-      spot_upnl: 现货浮盈
-      staked_equity: 质押净值
-      total_equity: 总净值
-      total_upnl: 总未实现盈亏
-      vault_equity: 金库净值
-      withdrawable: 可提余额
     manage:
       add_btn: 添加
       addr_placeholder: 0x... 钱包地址
@@ -1336,25 +1314,38 @@ widget:
       type_tp: 止盈
       wallet: 钱包
     overview:
+      add_manage: 管理
       col_equity: 总净值
       col_margin_risk: 保证金风险
-      col_period_pnl: 周期盈亏
       col_positions: 持仓数
-      col_roi: 收益率
-      col_stream: 同步方式
+      col_stream: 同步
       col_upnl: 未实现盈亏
-      col_volume: 成交量
-      col_wallet: 钱包
-      compact_equity_curve: 净值曲线
+      collapse_subs: 收起子账户
+      empty_search: 无匹配的组合或钱包
+      expand_subs: 展开子账户
       open_detail: 查看详情
+      preview_eff_leverage: 有效杠杆
+      preview_members: 成员钱包
+      preview_perp_equity: 永续净值
+      preview_spot_equity: 现货净值
+      preview_withdrawable: 可提余额
       risk_critical: 高危
       risk_elevated: 偏高
       risk_healthy: 健康
+      search_placeholder: 搜索组合或钱包...
+      section_bundles: 组合
+      section_wallets: 钱包
+      sort_carry_24h: 24h 资金费
       sort_equity: 总净值
       sort_manual: 置顶 / 手动
-      sort_period_pnl: 周期盈亏
+      sort_margin: 保证金率
+      sort_name: 名称
+      sort_positions: 持仓数
       sort_upnl: 未实现盈亏
-      top_positions: 重点持仓
+      sub_accounts_count: '%{count} 个子账户'
+      sub_accounts_count_one: '%{count} 个子账户'
+      wallets_count: '%{count} 个钱包'
+      wallets_count_one: '%{count} 个钱包'
     positions:
       asset: 资产
       available: 可用
@@ -1406,38 +1397,29 @@ widget:
       vault_name: 金库
       vaults_section: 金库仓位
       wallet: 钱包
-    sidebar:
-      add_manage: 添加 / 管理
-      all_wallets_placeholder: 全部钱包
-      click_again_all_hint: 再次点击返回全部钱包
-      collapse: 收起侧栏
-      empty_search: 无匹配的组合或钱包
-      expand: 展开侧栏
-      merge_subaccounts: 合并子账户
-      pin: 置顶
-      search_placeholder: 搜索组合或钱包...
-      section_bundles: 自定义组合
-      section_wallets: '监控钱包 (%{count}/%{limit})'
-      subaccounts_count: '%{count} 个子账户'
-      subaccounts_count_one: '%{count} 个子账户'
-      unpin: 取消置顶
-      wallets_count: '%{count} 个钱包'
-      wallets_count_one: '%{count} 个钱包'
     stream:
       age_days: '%{value} 天前'
       age_hours: '%{value} 小时前'
       age_just_now: 刚刚
       age_minutes: '%{value} 分钟前'
       age_seconds: '%{value} 秒前'
-      badge_degraded: 降级
-      badge_failed: 错误
-      badge_reconnecting: 重连
+      badge_degraded: DEG
+      badge_failed: ERR
+      badge_reconnecting: SYNC
       badge_rest: REST
       badge_ws: WS
-      downgrade_rest: 降级为 REST 轮询
+      meta_short_agent: AGT
+      meta_short_pm: PM
+      meta_short_sub: SUB
+      meta_short_uni: UNI
+      meta_short_vault: VLT
+      meta_tip_agent: API 代理地址
+      meta_tip_pm: 组合保证金
+      meta_tip_sub: 子账户
+      meta_tip_uni: 统一账户
+      meta_tip_vault: 金库账户
       mode_rest: REST 轮询
       mode_ws: 实时 WS
-      quota_label: 'WS %{used}/%{max}'
       swap_confirm: 确认替换 WS 席位
       swap_description: '全部 %{max} 个实时 WS 席位已满。请选择一个现有常驻 WS 钱包降级为 REST 轮询，以换位升级 %{wallet}：'
       swap_slot_full_hint: 'WS 席位已满 (%{used}/%{max}) — 点击换位升级'
@@ -1449,32 +1431,25 @@ widget:
       tooltip_rest_focused: '焦点快速 REST 轮询（WS 席位 %{used}/%{max} 已满）· 更新于 %{age}'
       tooltip_ws_permanent: '常驻实时 WS 流（席位 %{used}/%{max}）· 更新于 %{age}'
       tooltip_ws_temp_focus: '焦点临时借位 WS 流（席位 %{used}/%{max}）· 更新于 %{age}'
-      upgrade_ws: 升级为实时 WS
     tabs:
-      activity: 动态与流水
-      analytics: 绩效分析
-      orders: 挂单与 TWAP
-      overview: 总览
-      positions: 持仓与资产
+      activity: 动态
+      analytics: 分析
+      orders: 委托
+      positions: 持仓
     toolbar:
       alerts: 告警
       clear_filters: 清除筛选
-      csv_copied: 已复制 CSV 到剪贴板
       dust_1: 隐藏 $1 以下
       dust_10: 隐藏 $10 以下
       dust_100: 隐藏 $100 以下
       dust_label: 粉尘过滤
       dust_off: 全部显示
-      export_csv: 复制 CSV
       filter_all: 全部
       filter_all_dexes: 全部 DEX
       filter_all_tags: 全部标签
       filter_dex: DEX
       filter_tag: 标签
       more_actions: 更多选项
-      privacy_hide: 隐藏金额（隐私模式）
-      privacy_masked: '••••'
-      privacy_show: 显示金额
       refresh: 刷新
       search_coin: 筛选币种...
       sort_asc: 升序

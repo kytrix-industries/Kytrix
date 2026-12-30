@@ -47,7 +47,7 @@ use crate::{
     catalog::CatalogIndex,
     client::noop_gap,
     config::{
-        HYPERLIQUID_MAX_FILLS_RETENTION, HYPERLIQUID_MAX_FILLS_WINDOW_MS,
+        HYPERLIQUID_MAX_FILLS_PAGES_PER_CALL, HYPERLIQUID_MAX_FILLS_WINDOW_MS,
         HYPERLIQUID_MAX_HISTORICAL_ORDERS, HYPERLIQUID_MAX_LEDGER_PAGE_BATCH,
         HYPERLIQUID_MAX_ORDER_CHILDREN_DEPTH, HYPERLIQUID_MAX_PAGINATED_BATCH,
         HYPERLIQUID_MAX_PAGINATION_PAGES, HYPERLIQUID_PERP_DEX_PREFIX, ScopeKind, parse_route,
@@ -496,7 +496,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
             let mut raw_seen: AHashSet<(u64, u64, TradeSide, UnixMillis)> = AHashSet::new();
             let mut seen: AHashSet<(u64, u64, TradeSide, UnixMillis, ListingKey)> = AHashSet::new();
 
-            for page_idx in 0..HYPERLIQUID_MAX_PAGINATION_PAGES {
+            for page_idx in 0..HYPERLIQUID_MAX_FILLS_PAGES_PER_CALL {
                 let raw: Vec<WireUserFill> = self
                     .client()
                     .post_info(
@@ -515,8 +515,12 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                 self.client().debit_returned_items(raw.len());
                 let batch_len = raw.len();
                 let max_ts = raw.iter().map(|item| item.time.as_i64()).max();
+                let mut raw_added = 0usize;
                 for item in &raw {
-                    raw_seen.insert((item.tid, item.oid, item.side.into_trade_side(), item.time));
+                    if raw_seen.insert((item.tid, item.oid, item.side.into_trade_side(), item.time))
+                    {
+                        raw_added += 1;
+                    }
                 }
                 for fill in self.map_user_fills(address, &routes, &raw) {
                     if seen.insert((
@@ -529,24 +533,21 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                         out.push(fill);
                     }
                 }
-                if raw_seen.len() >= HYPERLIQUID_MAX_FILLS_RETENTION {
-                    truncated = true;
-                    break;
-                }
                 if batch_len < HYPERLIQUID_MAX_PAGINATED_BATCH {
                     break;
                 }
                 if max_ts.is_none_or(|ts| ts <= cursor_start) {
                     truncated = true;
                 }
-                if page_idx + 1 >= HYPERLIQUID_MAX_PAGINATION_PAGES {
-                    truncated = true;
-                    break;
-                }
                 let Some(next_start) = advance_cursor(cursor_start, max_ts) else {
                     break;
                 };
-                if next_start > end_ms {
+                if next_start > end_ms || (raw_added == 0 && max_ts.is_some_and(|ts| ts >= end_ms))
+                {
+                    break;
+                }
+                if page_idx + 1 >= HYPERLIQUID_MAX_FILLS_PAGES_PER_CALL {
+                    truncated = true;
                     break;
                 }
                 cursor_start = next_start;

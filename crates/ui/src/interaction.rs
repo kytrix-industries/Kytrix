@@ -158,6 +158,7 @@ fn collect_tab_stops(tree: &DomTree, node: NodeId, out: &mut Vec<NodeId>) {
         || tree
             .inherited_style(node)
             .is_some_and(|s| !s.enabled || !s.visible)
+        || tree.rare(node).is_some_and(|r| r.a11y_hidden)
     {
         return;
     }

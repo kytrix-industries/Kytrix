@@ -1,4 +1,5 @@
 use i18n::locale::Locale;
+use smol_str::SmolStr;
 use ui::{
     event::{KeyCode, Modifiers},
     headless::{effective_opacity, node_effective_screen_rect},
@@ -12,19 +13,22 @@ use widget::headless::assertions::{
     assert_region_non_uniform,
 };
 use widget_hyperliquid_wallet::{
-    config::{ActiveScope, DomainTab, HyperliquidWalletConfig},
+    address_book::BundleDraft,
+    config::{DomainTab, HyperliquidWalletConfig, OverviewViewMode},
     coordinator::CoordinatorConfig,
-    viewport::WidthTier,
+    model::DetailTarget,
+    viewport::{LEFT_LIST_WIDTH_PX, WidthTier},
 };
 
 use crate::fixtures::{
-    BASE_NOW_MS, CountingMarketHub, addr, click_effective_node, color_rgb_eq, descendants_of,
-    hl_widget, hydrate_all_seeded_wallets, mount_wallet_env, seed_rich_wallets_hub,
-    seed_wallets_book, visible_texts_under,
+    BASE_NOW_MS, CountingMarketHub, addr, click_effective_node, close_detail, color_rgb_eq,
+    descendants_of, drag_pointer, hl_widget, hydrate_all_seeded_wallets, mount_wallet_env,
+    open_detail_row, open_detail_tab, seed_rich_wallets_hub, seed_sub_account_hub_data,
+    seed_wallets_book, sub_addr, visible_texts_under,
 };
 
 #[test]
-fn lock_d1_zero_trading_controls_across_all_5_tabs_and_modals() {
+fn lock_d1_zero_trading_controls_across_overview_all_4_detail_tabs_and_modals() {
     let book = seed_wallets_book(10, 8, true);
     let hub = CountingMarketHub::new(true);
     seed_rich_wallets_hub(&hub, 10, 24, BASE_NOW_MS);
@@ -55,66 +59,67 @@ fn lock_d1_zero_trading_controls_across_all_5_tabs_and_modals() {
         "Leaderboard",
         "Official Leaderboard",
         "排行榜",
+        "Copy CSV",
+        "Hide balances",
+        "Merge sub-accounts",
+        "All Wallets",
     ];
 
-    let tab_labels = [
-        "Overview",
-        "Positions & Assets",
-        "Orders & TWAP",
-        "Activity & Flows",
-        "Analytics",
-    ];
-    for tab in tab_labels {
-        env.harness.click_a11y(accesskit::Role::Tab, tab);
-        env.harness.pump_until_idle(30);
-        for node in env.harness.dom_nodes() {
-            if !node.visible {
+    let check_dom = |h: &widget::headless::harness::WidgetHarness, phase: &str| {
+        for node in h.dom_nodes() {
+            if !node.visible || effective_opacity(h.window(), node.id) <= 0.1 {
                 continue;
             }
             for needle in forbidden {
                 if let Some(t) = &node.text {
                     assert!(
                         !t.eq_ignore_ascii_case(needle),
-                        "forbidden control text {needle:?} appeared on tab {tab:?}: {t:?}"
+                        "forbidden control text {needle:?} appeared in {phase}: {t:?}"
                     );
                 }
                 if let Some(l) = &node.a11y_label {
                     assert!(
                         !l.eq_ignore_ascii_case(needle),
-                        "forbidden a11y label {needle:?} appeared on tab {tab:?}: {l:?}"
+                        "forbidden a11y label {needle:?} appeared in {phase}: {l:?}"
                     );
                 }
             }
         }
-    }
+    };
+
+    check_dom(&env.harness, "overview table");
 
     env.harness
-        .click_a11y(accesskit::Role::Button, "Add / Manage");
+        .click_a11y(accesskit::Role::RadioButton, "Card grid");
+    env.harness.pump_until_idle(25);
+    check_dom(&env.harness, "overview cards");
+
+    env.harness
+        .click_a11y(accesskit::Role::RadioButton, "Comparison table");
+    env.harness.pump_until_idle(25);
+
+    open_detail_row(&mut env, "Alpha Whale");
+    for tab in ["Positions", "Orders", "Activity", "Analytics"] {
+        env.harness.click_a11y(accesskit::Role::Tab, tab);
+        env.harness.pump_until_idle(30);
+        check_dom(&env.harness, tab);
+    }
+
+    close_detail(&mut env);
+    env.harness.click_a11y(accesskit::Role::Button, "Manage");
     env.harness.pump_until_idle(60);
     assert!(
         hl_widget(&env.harness, &env.harness.primary_pane)
             .modals()
             .is_manage_open()
     );
-    for node in env.harness.dom_nodes() {
-        if !node.visible {
-            continue;
-        }
-        for needle in forbidden {
-            if let Some(t) = &node.text {
-                assert!(
-                    !t.eq_ignore_ascii_case(needle),
-                    "forbidden control text {needle:?} appeared inside Manage modal"
-                );
-            }
-        }
-    }
+    check_dom(&env.harness, "Manage modal");
     env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
     env.harness.pump_until_idle(60);
 }
 
 #[test]
-fn lock_d2_d13_pane_header_purity_33px_rail_toolbar_alignment_zero_x_drift_and_480_overflow() {
+fn lock_three_state_33px_chrome_overview_wide_detail_narrow_combobox_and_hysteresis() {
     let book = seed_wallets_book(12, 8, true);
     let hub = CountingMarketHub::new(true);
     seed_rich_wallets_hub(&hub, 12, 24, BASE_NOW_MS);
@@ -141,395 +146,130 @@ fn lock_d2_d13_pane_header_purity_33px_rail_toolbar_alignment_zero_x_drift_and_4
         header_root_r.size.height.0
     );
 
-    let header_desc = descendants_of(env.harness.window(), chrome.header_slot);
-    let tabs: Vec<_> = header_desc
-        .iter()
-        .filter(|n| n.visible && n.a11y_role == Some(accesskit::Role::Tab))
-        .collect();
-    assert_eq!(
-        tabs.len(),
-        5,
-        "PaneHeader header_slot must have exactly 5 Role::Tab nodes, got {}",
-        tabs.len()
-    );
-    let expected_tabs = [
-        "Overview",
-        "Positions & Assets",
-        "Orders & TWAP",
-        "Activity & Flows",
-        "Analytics",
-    ];
-    for (tab_node, expected) in tabs.iter().zip(expected_tabs.iter()) {
-        assert_eq!(
-            tab_node.a11y_label.as_deref(),
-            Some(*expected),
-            "unexpected header tab label"
-        );
-    }
-
-    for n in &header_desc {
-        if !n.visible {
-            continue;
-        }
-        assert!(
-            !matches!(
-                n.a11y_role,
-                Some(
-                    accesskit::Role::Button
-                        | accesskit::Role::Switch
-                        | accesskit::Role::ComboBox
-                        | accesskit::Role::TextInput
-                        | accesskit::Role::Search
+    let overview_header_controls: Vec<_> = descendants_of(env.harness.window(), chrome.header_slot)
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && matches!(
+                    n.a11y_role,
+                    Some(
+                        accesskit::Role::Tab
+                            | accesskit::Role::Button
+                            | accesskit::Role::ComboBox
+                            | accesskit::Role::TextInput
+                    )
                 )
-            ),
-            "PaneHeader header_slot must contain ZERO buttons/switches/comboboxes/inputs, found {:?} ({:?})",
-            n.a11y_role,
-            n.a11y_label
-        );
-    }
-
-    let (sidebar_top_bar, toolbar_root, alerts_node, privacy_node) = {
-        let w = hl_widget(&env.harness, &env.harness.primary_pane);
-        let sh = w.shell();
-        (
-            sh.sidebar_top_bar(),
-            sh.toolbar_root(),
-            sh.alerts_btn().root(),
-            sh.privacy_btn().root(),
-        )
-    };
-    let sb_top_r = env.harness.rect_of(sidebar_top_bar);
-    let tb_r = env.harness.rect_of(toolbar_root);
-    assert!(
-        (sb_top_r.origin.y.0 - tb_r.origin.y.0).abs() <= 0.5,
-        "sidebar_top.y ({:.2}) != toolbar.y ({:.2})",
-        sb_top_r.origin.y.0,
-        tb_r.origin.y.0
-    );
-    assert!(
-        (sb_top_r.size.height.0 - tb_r.size.height.0).abs() <= 0.5,
-        "sidebar_top.h ({:.2}) != toolbar.h ({:.2})",
-        sb_top_r.size.height.0,
-        tb_r.size.height.0
-    );
-    assert!(
-        (sb_top_r.size.height.0 - 33.0).abs() <= 0.5,
-        "sidebar_top.h must be 33px ±0.5, got {:.2}",
-        sb_top_r.size.height.0
-    );
-    assert!(
-        (tb_r.size.height.0 - 33.0).abs() <= 0.5,
-        "PaneToolbar must be single-row 33px ±0.5, got {:.2}",
-        tb_r.size.height.0
-    );
-
-    let sb_top_desc = descendants_of(env.harness.window(), sidebar_top_bar);
-    let sb_top_buttons: Vec<_> = sb_top_desc
-        .iter()
-        .filter(|n| n.visible && n.a11y_role == Some(accesskit::Role::Button))
+        })
         .collect();
-    assert_eq!(
-        sb_top_buttons.len(),
-        2,
-        "sidebar 33px top bar must contain exactly 2 buttons (+Add/Manage and Collapse)"
-    );
     assert!(
-        !sb_top_desc
-            .iter()
-            .any(|n| n.visible && n.a11y_role == Some(accesskit::Role::TextInput)),
-        "sidebar 33px top bar must NOT contain a search input"
+        overview_header_controls.is_empty(),
+        "Overview state must keep outer PaneHeader::header_slot empty, found {overview_header_controls:?}"
     );
 
-    let alerts_x_expanded = env.harness.rect_of(alerts_node).origin.x.0;
-    let privacy_x_expanded = env.harness.rect_of(privacy_node).origin.x.0;
-
-    env.harness
-        .click_a11y(accesskit::Role::Button, "Collapse sidebar");
-    env.harness.pump_until_idle(30);
+    let (master_tb, alerts_node) = {
+        let sh = hl_widget(&env.harness, &env.harness.primary_pane).shell();
+        (sh.master_toolbar_root(), sh.alerts_btn_node())
+    };
+    let mtb_r = env.harness.rect_of(master_tb);
     assert!(
-        !hl_widget(&env.harness, &env.harness.primary_pane)
-            .viewport_layout()
-            .sidebar_visible
+        (mtb_r.size.height.0 - 33.0).abs() <= 0.5,
+        "Master PaneToolbar must be 33px ±0.5, got {:.2}",
+        mtb_r.size.height.0
     );
-
-    let alerts_x_collapsed = env.harness.rect_of(alerts_node).origin.x.0;
-    let privacy_x_collapsed = env.harness.rect_of(privacy_node).origin.x.0;
+    let al_r = node_effective_screen_rect(env.harness.window(), alerts_node).expect("alerts rect");
     assert!(
-        (alerts_x_expanded - alerts_x_collapsed).abs() <= 0.5,
-        "Alerts button X drifted across collapse: {:.2} -> {:.2}",
-        alerts_x_expanded,
-        alerts_x_collapsed
-    );
-    assert!(
-        (privacy_x_expanded - privacy_x_collapsed).abs() <= 0.5,
-        "Privacy button X drifted across collapse: {:.2} -> {:.2}",
-        privacy_x_expanded,
-        privacy_x_collapsed
-    );
-
-    env.harness
-        .click_a11y(accesskit::Role::Button, "Expand sidebar");
-    env.harness.pump_until_idle(30);
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .viewport_layout()
-            .sidebar_visible
-    );
-    assert!(
-        (env.harness.rect_of(alerts_node).origin.x.0 - alerts_x_expanded).abs() <= 0.5,
-        "Alerts button X drifted after re-expand"
-    );
-    assert!(
-        (env.harness.rect_of(privacy_node).origin.x.0 - privacy_x_expanded).abs() <= 0.5,
-        "Privacy button X drifted after re-expand"
+        al_r.right().0 >= mtb_r.right().0 - 20.0 && al_r.right().0 <= mtb_r.right().0 + 1.0,
+        "Alerts button must sit at trailing edge of Overview primary toolbar: al={al_r:?} tb={mtb_r:?}"
     );
 
     env.harness.resize(420.0, 340.0);
     env.harness.pump_until_idle(30);
-    let overflow_btn = hl_widget(&env.harness, &env.harness.primary_pane)
-        .shell()
-        .overflow_btn()
-        .root();
-    let ovf_r = node_effective_screen_rect(env.harness.window(), overflow_btn)
-        .expect("overflow button visible at 420px");
-    assert!(ovf_r.size.width.0 > 12.0 && ovf_r.size.height.0 > 12.0);
-    click_effective_node(&mut env.harness, overflow_btn);
-    env.harness.pump_until_idle(30);
-    assert_contains_text(env.harness.window(), "Live alerts");
-    assert_contains_text(env.harness.window(), "Hide balances");
-
-    env.harness
-        .click_a11y(accesskit::Role::Button, "Live alerts");
-    env.harness.pump_until_idle(30);
     assert!(
         hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_alerts_open()
+            .viewport_layout()
+            .master_toolbar_compact
     );
+    let al_compact = node_effective_screen_rect(env.harness.window(), alerts_node)
+        .expect("alerts visible in compact overview toolbar");
+    assert!(al_compact.size.width.0 > 12.0 && al_compact.size.height.0 > 12.0);
+    let filter_btn = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .master_filter_btn_node();
+    click_effective_node(&mut env.harness, filter_btn);
+    env.harness.pump_until_idle(25);
+    assert_contains_text(env.harness.window(), "Tag");
     env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    env.harness.pump_until_idle(25);
+
+    env.harness.resize(1280.0, 800.0);
     env.harness.pump_until_idle(30);
-}
+    open_detail_row(&mut env, "Alpha Whale");
+    assert!(hl_widget(&env.harness, &env.harness.primary_pane).is_detail_open());
 
-#[test]
-fn lock_d16_full_width_search_below_33px_hairline_filters_bundles_and_wallets_and_clears() {
-    let book = seed_wallets_book(12, 8, true);
-    let hub = CountingMarketHub::new(true);
-    seed_rich_wallets_hub(&hub, 12, 16, BASE_NOW_MS);
-    let mut env = mount_wallet_env(
-        HyperliquidWalletConfig::default(),
-        book,
-        hub,
-        LogicalSize::new(px(1280.0), px(800.0)),
-        None,
-        CoordinatorConfig::deterministic_test(),
-    );
-    hydrate_all_seeded_wallets(&mut env, &[addr(1)]);
-
-    let (sb_root, sb_top, search_root, sb_list) = {
+    let (ll_host, detail_hdr, detail_sub, close_btn, combo_node) = {
         let sh = hl_widget(&env.harness, &env.harness.primary_pane).shell();
         (
-            sh.sidebar_root(),
-            sh.sidebar_top_bar(),
-            sh.sidebar_search_input().root(),
-            sh.sidebar_list_host(),
+            sh.left_list_host(),
+            sh.detail_header_root(),
+            sh.detail_subtoolbar_root(),
+            sh.detail_close_btn_node(),
+            sh.target_combobox_node(),
         )
     };
-    let sb_r = env.harness.rect_of(sb_root);
-    let top_r = env.harness.rect_of(sb_top);
-    let sr = env.harness.rect_of(search_root);
-
+    let ll_r = env.harness.rect_of(ll_host);
     assert!(
-        sr.origin.y.0 >= top_r.bottom().0 - 0.5,
-        "SearchInput y ({:.2}) must sit below 33px sidebar_top bottom ({:.2})",
-        sr.origin.y.0,
-        top_r.bottom().0
+        (ll_r.size.width.0 - LEFT_LIST_WIDTH_PX).abs() <= 0.6,
+        "Wide Detail LeftList width must be 220px ±0.6, got {:.2}",
+        ll_r.size.width.0
+    );
+    let dh_r = env.harness.rect_of(detail_hdr);
+    let ds_r = env.harness.rect_of(detail_sub);
+    assert!(
+        (dh_r.size.height.0 - 33.0).abs() <= 0.5,
+        "Detail PaneHeader height must be 33px ±0.5, got {:.2}",
+        dh_r.size.height.0
     );
     assert!(
-        sr.size.width.0 >= sb_r.size.width.0 - 24.0,
-        "SearchInput width ({:.2}) must span full sidebar width ({:.2} - 24)",
-        sr.size.width.0,
-        sb_r.size.width.0
-    );
-    assert!(
-        (sr.size.height.0 - 24.0).abs() <= 0.5,
-        "SearchInput height ({:.2}) must be ControlSize::Xs (24px ±0.5)",
-        sr.size.height.0
+        (ds_r.size.height.0 - 33.0).abs() <= 0.5,
+        "Detail sub-toolbar height must be 33px ±0.5, got {:.2}",
+        ds_r.size.height.0
     );
 
-    let initial_texts = visible_texts_under(env.harness.window(), sb_list);
-    assert!(initial_texts.iter().any(|t| t.contains("Core Whales")));
-    assert!(initial_texts.iter().any(|t| t.contains("HIP-3 Desks")));
-    assert!(initial_texts.iter().any(|t| t.contains("Alpha Whale")));
-    assert!(initial_texts.iter().any(|t| t.contains("Unified PM")));
-
-    let search_text_node = hl_widget(&env.harness, &env.harness.primary_pane)
-        .shell()
-        .sidebar_search_input()
-        .text_node();
-    env.harness.click_node(search_text_node);
-    env.harness.type_text("HIP-3");
-    env.harness.pump_until_idle(30);
-    let filtered_bundle = visible_texts_under(env.harness.window(), sb_list);
-    assert!(
-        filtered_bundle.iter().any(|t| t.contains("HIP-3 Desks")),
-        "search must match Bundle name"
-    );
-    assert!(
-        !filtered_bundle.iter().any(|t| t.contains("Core Whales")),
-        "search must hide non-matching Bundle"
-    );
-    assert!(
-        !filtered_bundle.iter().any(|t| t.contains("Alpha Whale")),
-        "search must hide non-matching Wallet"
-    );
-
-    let clear_btn = descendants_of(env.harness.window(), search_root)
+    let detail_tabs: Vec<_> = descendants_of(env.harness.window(), detail_hdr)
         .into_iter()
-        .find(|n| n.visible && n.a11y_role == Some(accesskit::Role::Button))
-        .expect("SearchInput trailing clear button");
-    env.harness.click(
-        clear_btn.x + clear_btn.width * 0.5,
-        clear_btn.y + clear_btn.height * 0.5,
-    );
-    env.harness.pump_until_idle(30);
-    let restored = visible_texts_under(env.harness.window(), sb_list);
-    assert!(restored.iter().any(|t| t.contains("Core Whales")));
-    assert!(restored.iter().any(|t| t.contains("Alpha Whale")));
-
-    env.harness.click_node(search_text_node);
-    env.harness.type_text("Basis Sub");
-    env.harness.pump_until_idle(30);
-    let filtered_sub = visible_texts_under(env.harness.window(), sb_list);
-    assert!(
-        filtered_sub.iter().any(|t| t.contains("Alpha Whale")),
-        "search must match wallet by sub-account name"
-    );
-    assert!(!filtered_sub.iter().any(|t| t.contains("Unified PM")));
-
-    let clear_btn2 = descendants_of(env.harness.window(), search_root)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_role == Some(accesskit::Role::Button))
-        .expect("SearchInput clear button after sub search");
-    env.harness.click(
-        clear_btn2.x + clear_btn2.width * 0.5,
-        clear_btn2.y + clear_btn2.height * 0.5,
-    );
-    env.harness.pump_until_idle(30);
-}
-
-#[test]
-fn lock_d17_zero_all_wallets_sidebar_row_click_again_deselect_hysteresis_and_clearable_combobox() {
-    let book = seed_wallets_book(12, 8, true);
-    let hub = CountingMarketHub::new(true);
-    seed_rich_wallets_hub(&hub, 12, 16, BASE_NOW_MS);
-    let mut env = mount_wallet_env(
-        HyperliquidWalletConfig::default(),
-        book,
-        hub,
-        LogicalSize::new(px(1280.0), px(800.0)),
-        None,
-        CoordinatorConfig::deterministic_test(),
-    );
-    hydrate_all_seeded_wallets(&mut env, &[addr(1)]);
-
-    let (sb_root, sb_list) = {
-        let sh = hl_widget(&env.harness, &env.harness.primary_pane).shell();
-        (sh.sidebar_root(), sh.sidebar_list_host())
-    };
-    let sb_texts = visible_texts_under(env.harness.window(), sb_root);
-    for t in &sb_texts {
-        assert!(
-            !t.eq_ignore_ascii_case("All Wallets") && !t.contains("全部钱包"),
-            "sidebar must contain ZERO permanent 'All Wallets' / '全部钱包' row, found {t:?}"
-        );
+        .filter(|n| n.visible && n.a11y_role == Some(accesskit::Role::Tab))
+        .collect();
+    assert_eq!(detail_tabs.len(), 4);
+    let expected_tabs = ["Positions", "Orders", "Activity", "Analytics"];
+    for (node, expected) in detail_tabs.iter().zip(expected_tabs.iter()) {
+        assert_eq!(node.a11y_label.as_deref(), Some(*expected));
     }
 
     assert_eq!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .config_ref()
-            .scope,
-        ActiveScope::AllWallets
+        env.harness.window().tooltip(close_btn),
+        Some("Close wallet detail"),
+        "Detail X button tooltip must be 'Close wallet detail'"
     );
-    let initial_selected = descendants_of(env.harness.window(), sb_list)
+    let sub_has_alerts = descendants_of(env.harness.window(), detail_sub)
         .into_iter()
-        .filter(|n| n.visible && n.a11y_selected == Some(true))
-        .count();
-    assert_eq!(
-        initial_selected, 0,
-        "initially 0 sidebar rows may be selected"
-    );
-
-    let alpha_row = descendants_of(env.harness.window(), sb_list)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Alpha Whale"))
-        .expect("Alpha Whale sidebar row");
-    click_effective_node(&mut env.harness, alpha_row.id);
-    env.harness.pump_until_idle(30);
-    assert_eq!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .config_ref()
-            .scope,
-        ActiveScope::Wallet {
-            address: addr(1),
-            sub_account: None,
-            merge_sub_accounts: false,
-        }
-    );
-    let alpha_selected = descendants_of(env.harness.window(), sb_list)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Alpha Whale"))
-        .expect("selected Alpha Whale row");
-    assert_eq!(alpha_selected.a11y_selected, Some(true));
+        .any(|n| n.visible && n.a11y_label.as_deref() == Some("Alerts"));
     assert!(
-        env.harness
-            .window()
-            .tooltip(alpha_selected.id)
-            .is_some_and(|tip| tip.contains("Click again")),
-        "selected sidebar row must hint click-again to return to all wallets"
+        !sub_has_alerts,
+        "Detail domain sub-toolbar must NEVER contain Alerts button"
     );
-
-    click_effective_node(&mut env.harness, alpha_selected.id);
-    env.harness.pump_until_idle(30);
-    assert_eq!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .config_ref()
-            .scope,
-        ActiveScope::AllWallets
-    );
-
-    let bundle_row = descendants_of(env.harness.window(), sb_list)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Core Whales"))
-        .expect("Core Whales bundle row");
-    click_effective_node(&mut env.harness, bundle_row.id);
-    env.harness.pump_until_idle(30);
-    assert!(matches!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .config_ref()
-            .scope,
-        ActiveScope::Bundle { .. }
-    ));
-    let bundle_selected = descendants_of(env.harness.window(), sb_list)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Core Whales"))
-        .expect("selected bundle row");
-    assert_eq!(bundle_selected.a11y_selected, Some(true));
-    click_effective_node(&mut env.harness, bundle_selected.id);
-    env.harness.pump_until_idle(30);
-    assert_eq!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .config_ref()
-            .scope,
-        ActiveScope::AllWallets
+    let combo_wide_r = env.harness.rect_of(combo_node);
+    assert!(
+        combo_wide_r.size.width.0 <= 0.5,
+        "Wide Detail (>= 760px) must keep outer PaneHeader target Combobox hidden"
     );
 
     let hysteresis_probe = [
-        (725.0f32, true),
-        (718.0, true),
-        (722.0, true),
-        (710.0, false),
-        (726.0, false),
-        (732.0, true),
+        (765.0f32, true),
+        (756.0, true),
+        (762.0, true),
+        (750.0, false),
+        (766.0, false),
+        (772.0, true),
     ];
     for (w, expected_vis) in hysteresis_probe {
         env.harness.resize(w, 700.0);
@@ -537,9 +277,9 @@ fn lock_d17_zero_all_wallets_sidebar_row_click_again_deselect_hysteresis_and_cle
         assert_eq!(
             hl_widget(&env.harness, &env.harness.primary_pane)
                 .viewport_layout()
-                .sidebar_visible,
+                .left_list_visible,
             expected_vis,
-            "8px sidebar hysteresis violated at width {w}"
+            "760px ± 8px LeftList hysteresis violated at width {w}"
         );
     }
 
@@ -548,47 +288,302 @@ fn lock_d17_zero_all_wallets_sidebar_row_click_again_deselect_hysteresis_and_cle
     assert!(
         !hl_widget(&env.harness, &env.harness.primary_pane)
             .viewport_layout()
-            .sidebar_visible
+            .left_list_visible
     );
-
-    let combo_root = hl_widget(&env.harness, &env.harness.primary_pane)
-        .shell()
-        .scope_combobox()
-        .root();
+    let combo_narrow_r = node_effective_screen_rect(env.harness.window(), combo_node)
+        .expect("narrow target combobox visible");
     assert!(
-        visible_texts_under(env.harness.window(), combo_root)
-            .iter()
-            .any(|t| t.contains("All wallets")),
-        "collapsed scope Combobox must show 'All wallets' placeholder"
+        (combo_narrow_r.size.width.0 - 180.0).abs() <= 4.0,
+        "Narrow outer PaneHeader target Combobox must be ~180px, got {:.1}",
+        combo_narrow_r.size.width.0
+    );
+    assert!(
+        !descendants_of(env.harness.window(), combo_node)
+            .into_iter()
+            .any(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Button)
+                    && n.a11y_label
+                        .as_deref()
+                        .is_some_and(|l| l.to_ascii_lowercase().contains("clear"))
+            }),
+        "Narrow target Combobox must be clearable(false) with zero clear button"
     );
 
-    click_effective_node(&mut env.harness, combo_root);
+    click_effective_node(&mut env.harness, combo_node);
     env.harness.pump_until_idle(30);
-    env.harness.click_text("Alpha Whale");
+    env.harness.click_text("Unified PM");
     env.harness.pump_until_idle(30);
     assert_eq!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .config_ref()
-            .scope
-            .focused_wallet(),
-        Some(addr(1))
+        hl_widget(&env.harness, &env.harness.primary_pane).detail_target(),
+        Some(&DetailTarget::Wallet { address: addr(2) })
     );
 
-    let clear_combo_btn = descendants_of(env.harness.window(), combo_root)
+    for locale in [Locale::En, Locale::ZhCn] {
+        env.harness.set_language(locale);
+        env.harness.resize(360.0, 320.0);
+        env.harness.pump_until_idle(30);
+        env.harness.assert_rendered_text_integrity();
+        if locale == Locale::ZhCn {
+            assert_eq!(
+                env.harness.window().tooltip(close_btn),
+                Some("关闭钱包详情")
+            );
+            assert_not_contains_text(env.harness.window(), "编组");
+        }
+    }
+
+    env.harness.set_language(Locale::En);
+    env.harness.resize(1280.0, 800.0);
+    env.harness.pump_until_idle(30);
+    close_detail(&mut env);
+    assert!(!hl_widget(&env.harness, &env.harness.primary_pane).is_detail_open());
+}
+
+#[test]
+fn lock_master_table_40px_inline_subaccount_expand_master_cards_2d_drag_and_empty_bundle() {
+    let book = seed_wallets_book(10, 8, true);
+    let empty_bundle = book
+        .create_bundle(BundleDraft {
+            name: SmolStr::new_static("Empty Vaults"),
+            color_slot: 5,
+            members: Vec::new(),
+            include_sub_accounts: false,
+        })
+        .expect("create empty bundle");
+    let hub = CountingMarketHub::new(true);
+    seed_rich_wallets_hub(&hub, 10, 16, BASE_NOW_MS);
+    seed_sub_account_hub_data(&hub, sub_addr(1, 1), BASE_NOW_MS);
+    let mut env = mount_wallet_env(
+        HyperliquidWalletConfig::default(),
+        book,
+        hub,
+        LogicalSize::new(px(1280.0), px(800.0)),
+        None,
+        CoordinatorConfig::deterministic_test(),
+    );
+    hydrate_all_seeded_wallets(&mut env, &[addr(1)]);
+
+    let mt_host = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .master_table_host();
+
+    for dpr in [1.0f32, 1.5, 2.0] {
+        env.harness.headless.resize_window(
+            env.harness.win,
+            LogicalSize::new(px(1280.0), px(800.0)),
+            ScaleFactor::new(dpr),
+        );
+        env.harness.pump_until_idle(25);
+        env.harness.assert_rendered_text_integrity();
+        let rows: Vec<_> = descendants_of(env.harness.window(), mt_host)
+            .into_iter()
+            .filter(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Row)
+                    && n.a11y_label.as_deref() != Some("Header")
+                    && effective_opacity(env.harness.window(), n.id) > 0.5
+            })
+            .collect();
+        assert!(
+            rows.len() >= 5,
+            "expected >=5 MasterTable rows at dpr={dpr}"
+        );
+        for r in &rows {
+            let rr = node_effective_screen_rect(env.harness.window(), r.id).expect("row rect");
+            assert!(
+                (rr.size.height.0 - 40.0).abs() <= 1.0,
+                "MasterTable row {:?} must be 40px ±1 at dpr={dpr}, got {:.2}",
+                r.a11y_label,
+                rr.size.height.0
+            );
+        }
+    }
+    env.harness.headless.resize_window(
+        env.harness.win,
+        LogicalSize::new(px(1280.0), px(800.0)),
+        ScaleFactor::ONE,
+    );
+    env.harness.pump_until_idle(25);
+
+    let mt_texts_before = visible_texts_under(env.harness.window(), mt_host);
+    assert!(
+        !mt_texts_before.iter().any(|t| t.contains("Basis Sub")),
+        "sub-accounts must default to collapsed in MasterTable"
+    );
+
+    let alpha_row = descendants_of(env.harness.window(), mt_host)
         .into_iter()
-        .find(|n| n.visible && n.a11y_role == Some(accesskit::Role::Button))
-        .expect("clearable Combobox × button");
-    env.harness.click(
-        clear_combo_btn.x + clear_combo_btn.width * 0.5,
-        clear_combo_btn.y + clear_combo_btn.height * 0.5,
+        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Alpha Whale"))
+        .expect("Alpha Whale MasterTable row");
+    let expand_btn = descendants_of(env.harness.window(), alpha_row.id)
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::Button)
+                && n.a11y_label.as_deref() == Some("Expand sub-accounts")
+        })
+        .expect("Alpha Whale expand sub-accounts button");
+    click_effective_node(&mut env.harness, expand_btn.id);
+    env.harness.pump_until_idle(30);
+
+    let mt_texts_expanded = visible_texts_under(env.harness.window(), mt_host);
+    assert!(
+        mt_texts_expanded.iter().any(|t| t.contains("Basis Sub")),
+        "expanding MasterTable sub-accounts chevron must reveal Basis Sub row inline"
     );
+    assert!(
+        mt_texts_expanded.iter().any(|t| t.contains("Hedge Sub")),
+        "expanding MasterTable sub-accounts chevron must reveal Hedge Sub row inline"
+    );
+    assert!(
+        hl_widget(&env.harness, &env.harness.primary_pane)
+            .engine()
+            .slot_index(sub_addr(1, 1))
+            .is_some(),
+        "expanding sub-accounts must mount Basis Sub into engine active slots on demand"
+    );
+
+    let collapse_btn = descendants_of(env.harness.window(), alpha_row.id)
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::Button)
+                && n.a11y_label.as_deref() == Some("Collapse sub-accounts")
+        })
+        .expect("Alpha Whale collapse sub-accounts button");
+    click_effective_node(&mut env.harness, collapse_btn.id);
+    env.harness.pump_until_idle(25);
+    assert!(
+        !visible_texts_under(env.harness.window(), mt_host)
+            .iter()
+            .any(|t| t.contains("Basis Sub")),
+        "collapsing MasterTable chevron must hide sub-accounts"
+    );
+
+    env.harness
+        .click_a11y(accesskit::Role::RadioButton, "Card grid");
     env.harness.pump_until_idle(30);
     assert_eq!(
         hl_widget(&env.harness, &env.harness.primary_pane)
             .config_ref()
-            .scope,
-        ActiveScope::AllWallets
+            .overview_view_mode,
+        OverviewViewMode::Cards
     );
+    let mc_host = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .master_cards_host();
+    let card_texts_en = visible_texts_under(env.harness.window(), mc_host);
+    assert!(
+        card_texts_en.iter().any(|t| t == "2 sub-accounts"),
+        "MasterCards must render neutral '2 sub-accounts' label, saw: {card_texts_en:?}"
+    );
+    env.harness.set_language(Locale::ZhCn);
+    env.harness.pump_until_idle(25);
+    let card_texts_zh = visible_texts_under(env.harness.window(), mc_host);
+    assert!(
+        card_texts_zh.iter().any(|t| t == "2 个子账户"),
+        "MasterCards ZH-CN must render neutral '2 个子账户' (not '包含'), saw: {card_texts_zh:?}"
+    );
+    assert!(!card_texts_zh.iter().any(|t| t.contains("包含")));
+    env.harness.set_language(Locale::En);
+    env.harness.pump_until_idle(25);
+
+    let card_w2 = descendants_of(env.harness.window(), mc_host)
+        .into_iter()
+        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Unified PM"))
+        .expect("Unified PM card");
+    let card_w4 = descendants_of(env.harness.window(), mc_host)
+        .into_iter()
+        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Missing Role"))
+        .expect("Missing Role card");
+    let r2 = node_effective_screen_rect(env.harness.window(), card_w2.id).expect("r2");
+    let r4 = node_effective_screen_rect(env.harness.window(), card_w4.id).expect("r4");
+    assert!(
+        (r2.size.height.0 - 128.0).abs() <= 1.0,
+        "MasterCards card height must be 128px ±1, got {:.2}",
+        r2.size.height.0
+    );
+
+    let unpinned_before: Vec<_> = env
+        .book
+        .load()
+        .document
+        .ordered_wallets()
+        .into_iter()
+        .filter(|w| !w.pinned)
+        .map(|w| w.address)
+        .collect();
+    assert_eq!(unpinned_before[0], addr(2));
+
+    drag_pointer(
+        &mut env.harness,
+        (r2.origin.x.0 + 40.0, r2.origin.y.0 + 40.0),
+        (r4.origin.x.0 + r4.size.width.0 * 0.75, r4.origin.y.0 + 40.0),
+        8,
+    );
+    let unpinned_after: Vec<_> = env
+        .book
+        .load()
+        .document
+        .ordered_wallets()
+        .into_iter()
+        .filter(|w| !w.pinned)
+        .map(|w| w.address)
+        .collect();
+    assert_ne!(
+        unpinned_after, unpinned_before,
+        "MasterCards intra-band 2D drag must reorder wallets in HyperliquidAddressBookStore"
+    );
+
+    let unpinned_before_cross: Vec<_> = env
+        .book
+        .load()
+        .document
+        .ordered_wallets()
+        .into_iter()
+        .filter(|w| !w.pinned)
+        .map(|w| w.address)
+        .collect();
+    let card_pinned = descendants_of(env.harness.window(), mc_host)
+        .into_iter()
+        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Alpha Whale"))
+        .expect("Alpha Whale pinned card");
+    let card_unpinned = descendants_of(env.harness.window(), mc_host)
+        .into_iter()
+        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Agent Desk"))
+        .expect("Agent Desk unpinned card");
+    let rp = node_effective_screen_rect(env.harness.window(), card_pinned.id).expect("rp");
+    let ru = node_effective_screen_rect(env.harness.window(), card_unpinned.id).expect("ru");
+    drag_pointer(
+        &mut env.harness,
+        (rp.origin.x.0 + 40.0, rp.origin.y.0 + 40.0),
+        (ru.origin.x.0 + 40.0, ru.origin.y.0 + 40.0),
+        8,
+    );
+    let doc_after_cross = env.book.load().document.clone();
+    assert!(
+        doc_after_cross.wallet(addr(1)).is_some_and(|w| w.pinned),
+        "dragging a pinned card toward the unpinned band must clamp within the pinned band and never unpin"
+    );
+    let unpinned_after_cross: Vec<_> = doc_after_cross
+        .ordered_wallets()
+        .into_iter()
+        .filter(|w| !w.pinned)
+        .map(|w| w.address)
+        .collect();
+    assert_eq!(
+        unpinned_after_cross, unpinned_before_cross,
+        "dragging a pinned card toward the unpinned band must never mutate unpinned wallet order"
+    );
+
+    open_detail_row(&mut env, "Empty Vaults");
+    assert_eq!(
+        hl_widget(&env.harness, &env.harness.primary_pane).detail_target(),
+        Some(&DetailTarget::Bundle(empty_bundle.id))
+    );
+    assert_contains_text(env.harness.window(), "Empty bundle");
+    close_detail(&mut env);
 }
 
 #[test]
@@ -597,12 +592,6 @@ fn lock_d6_analytics_4_real_axis_charts_drawdown_market_down_cursor_hover_and_co
     let hub = CountingMarketHub::new(true);
     seed_rich_wallets_hub(&hub, 10, 48, BASE_NOW_MS);
     let cfg = HyperliquidWalletConfig {
-        scope: ActiveScope::Wallet {
-            address: addr(1),
-            sub_account: None,
-            merge_sub_accounts: false,
-        },
-        active_tab: DomainTab::Analytics,
         analytics_show_drawdown: true,
         ..HyperliquidWalletConfig::default()
     };
@@ -615,6 +604,7 @@ fn lock_d6_analytics_4_real_axis_charts_drawdown_market_down_cursor_hover_and_co
         CoordinatorConfig::deterministic_test(),
     );
     hydrate_all_seeded_wallets(&mut env, &[addr(1)]);
+    open_detail_tab(&mut env, "Alpha Whale", "Analytics");
 
     let all_texts = env.harness.visible_texts();
     assert!(
@@ -732,7 +722,7 @@ fn lock_d6_analytics_4_real_axis_charts_drawdown_market_down_cursor_hover_and_co
                 && n.text.as_deref() == Some("Drawdown")
                 && effective_opacity(env.harness.window(), n.id) > 0.5
         })
-        .expect("hovering equity chart must show cursor-following PersistentHoverCardHandle");
+        .expect("hovering equity chart must show cursor-following PlotHoverCardHandle");
     let hc_rect_1 =
         node_effective_screen_rect(env.harness.window(), hover_lbl_1.id).expect("hover card rect1");
     assert!(
@@ -769,9 +759,7 @@ fn lock_d6_analytics_4_real_axis_charts_drawdown_market_down_cursor_hover_and_co
     );
     env.harness.pump_until_idle(30);
     assert_eq!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .config_ref()
-            .active_tab,
+        hl_widget(&env.harness, &env.harness.primary_pane).detail_tab(),
         DomainTab::Activity,
         "clicking Per-Coin PnL bar must filter/navigate to Activity Fills"
     );
@@ -794,9 +782,7 @@ fn lock_d9_three_tier_responsive_table_alignment_and_standard_ui_gates() {
 
     env.harness.run_standard_ui_gates();
 
-    env.harness
-        .click_a11y(accesskit::Role::Tab, "Positions & Assets");
-    env.harness.pump_until_idle(30);
+    open_detail_tab(&mut env, "Alpha Whale", "Positions");
     assert_eq!(
         hl_widget(&env.harness, &env.harness.primary_pane)
             .viewport_layout()
@@ -872,7 +858,7 @@ fn lock_d9_three_tier_responsive_table_alignment_and_standard_ui_gates() {
         4,
     );
 
-    env.harness.resize(740.0, 680.0);
+    env.harness.resize(700.0, 680.0);
     env.harness.pump_until_idle(30);
     assert_eq!(
         hl_widget(&env.harness, &env.harness.primary_pane)
@@ -942,8 +928,7 @@ fn lock_d21_manage_modal_640px_2tab_topbar_dynamic_quota_and_dpr() {
     );
     hydrate_all_seeded_wallets(&mut env, &[addr(1)]);
 
-    env.harness
-        .click_a11y(accesskit::Role::Button, "Add / Manage");
+    env.harness.click_a11y(accesskit::Role::Button, "Manage");
     env.harness.pump_until_idle(60);
 
     let manage_root = hl_widget(&env.harness, &env.harness.primary_pane)
@@ -976,32 +961,6 @@ fn lock_d21_manage_modal_640px_2tab_topbar_dynamic_quota_and_dpr() {
     );
     assert_eq!(tabs[0].a11y_label.as_deref(), Some("Wallets"));
     assert_eq!(tabs[1].a11y_label.as_deref(), Some("Bundles"));
-
-    let mut tab_strip_root = tabs[0].id;
-    let mut found_33px_strip = false;
-    while let Some(parent) = env.harness.window().parent(tab_strip_root) {
-        if parent == manage_root {
-            break;
-        }
-        let pr = env.harness.rect_of(parent);
-        if (pr.size.height.0 - 33.0).abs() <= 1.0
-            && (pr.size.width.0 - modal_r.size.width.0).abs() <= 2.5
-        {
-            found_33px_strip = true;
-            assert!(
-                (pr.origin.x.0 - modal_r.origin.x.0).abs() <= 2.0,
-                "flush 33px TabBar must align with modal left edge ({:.2} vs {:.2})",
-                pr.origin.x.0,
-                modal_r.origin.x.0
-            );
-            break;
-        }
-        tab_strip_root = parent;
-    }
-    assert!(
-        found_33px_strip,
-        "Manage Modal must have a flush 33px full-width TabBar strip"
-    );
 
     assert!(
         !desc
@@ -1111,7 +1070,7 @@ fn lock_d21_manage_modal_640px_2tab_topbar_dynamic_quota_and_dpr() {
                 && rest_r.right().0 <= in_r.origin.x.0 + 0.5
                 && in_r.right().0 <= add_r.origin.x.0 + 0.5
                 && add_r.right().0 <= mr.right().0 + 0.5,
-            "top bar items must not overlap or clip at dpr={dpr}: ws={ws_r:?}, rest={rest_r:?}, in={in_r:?}, add={add_r:?}, modal={mr:?}"
+            "top bar items must not overlap or clip at dpr={dpr}"
         );
     }
 
@@ -1142,7 +1101,7 @@ fn lock_d21_manage_modal_640px_2tab_topbar_dynamic_quota_and_dpr() {
 }
 
 #[test]
-fn lock_d25_42px_compact_2line_sidebar_rows_collapse_zero_width_stripe_and_dpr() {
+fn lock_left_list_220px_3_short_badges_14px_pad_and_rightmost_subaccount_chevron() {
     let book = seed_wallets_book(12, 8, true);
     let hub = CountingMarketHub::new(true);
     seed_rich_wallets_hub(&hub, 12, 16, BASE_NOW_MS);
@@ -1155,27 +1114,36 @@ fn lock_d25_42px_compact_2line_sidebar_rows_collapse_zero_width_stripe_and_dpr()
         CoordinatorConfig::deterministic_test(),
     );
     hydrate_all_seeded_wallets(&mut env, &[addr(1)]);
+    open_detail_row(&mut env, "Alpha Whale");
 
-    let (sb_root, sb_list) = {
-        let sh = hl_widget(&env.harness, &env.harness.primary_pane).shell();
-        (sh.sidebar_root(), sh.sidebar_list_host())
-    };
-    let alpha_row = descendants_of(env.harness.window(), sb_list)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Alpha Whale"))
-        .expect("Alpha Whale row");
-    let chevron = descendants_of(env.harness.window(), alpha_row.id)
+    let ll_host = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .left_list_host();
+
+    let alpha_row = descendants_of(env.harness.window(), ll_host)
         .into_iter()
         .find(|n| {
             n.visible
-                && n.kind == "Box"
-                && (n.width - 14.0).abs() <= 1.5
-                && (n.height - 14.0).abs() <= 1.5
-                && effective_opacity(env.harness.window(), n.id) > 0.5
+                && n.a11y_role == Some(accesskit::Role::ListItem)
+                && n.a11y_label.as_deref() == Some("Alpha Whale")
         })
-        .expect("Alpha Whale sub-account chevron");
-    click_effective_node(&mut env.harness, chevron.id);
+        .expect("Alpha Whale LeftList row");
+    let expand_btn = descendants_of(env.harness.window(), alpha_row.id)
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::Button)
+                && n.a11y_label.as_deref() == Some("Expand sub-accounts")
+        })
+        .expect("Alpha Whale LeftList rightmost expand button");
+    click_effective_node(&mut env.harness, expand_btn.id);
     env.harness.pump_until_idle(30);
+    assert!(
+        visible_texts_under(env.harness.window(), ll_host)
+            .iter()
+            .any(|t| t.contains("Basis Sub")),
+        "LeftList expand chevron must reveal sub-accounts"
+    );
 
     for dpr in [1.0f32, 1.5, 2.0] {
         env.harness.headless.resize_window(
@@ -1186,15 +1154,15 @@ fn lock_d25_42px_compact_2line_sidebar_rows_collapse_zero_width_stripe_and_dpr()
         env.harness.pump_until_idle(30);
         env.harness.assert_rendered_text_integrity();
 
-        let sb_r = env.harness.rect_of(sb_root);
+        let ll_r = env.harness.rect_of(ll_host);
         assert!(
-            (sb_r.size.width.0 - 216.0).abs() <= 0.6,
-            "sidebar width must remain 216px at dpr={dpr}, got {:.2}",
-            sb_r.size.width.0
+            (ll_r.size.width.0 - LEFT_LIST_WIDTH_PX).abs() <= 0.6,
+            "LeftList width must remain 220px at dpr={dpr}, got {:.2}",
+            ll_r.size.width.0
         );
 
-        let sb_desc = descendants_of(env.harness.window(), sb_list);
-        let visible_rows: Vec<_> = sb_desc
+        let ll_desc = descendants_of(env.harness.window(), ll_host);
+        let visible_rows: Vec<_> = ll_desc
             .iter()
             .filter(|n| {
                 n.visible
@@ -1202,187 +1170,26 @@ fn lock_d25_42px_compact_2line_sidebar_rows_collapse_zero_width_stripe_and_dpr()
                     && effective_opacity(env.harness.window(), n.id) > 0.5
             })
             .collect();
-        assert!(
-            visible_rows.len() >= 5,
-            "expected >=5 visible sidebar rows at dpr={dpr}"
-        );
+        assert!(visible_rows.len() >= 5);
         for row in &visible_rows {
-            let rr = node_effective_screen_rect(env.harness.window(), row.id)
-                .expect("sidebar row effective rect");
+            let rr = node_effective_screen_rect(env.harness.window(), row.id).expect("row rect");
             assert!(
-                (rr.size.height.0 - 42.0).abs() <= 1.0,
-                "sidebar row {:?} height must be 42px ±1 at dpr={dpr}, got {:.2}",
+                (rr.size.height.0 - 44.0).abs() <= 1.0,
+                "LeftList row {:?} height must be 44px ±1 at dpr={dpr}, got {:.2}",
                 row.a11y_label,
                 rr.size.height.0
             );
             assert!(
-                rr.right().0 <= sb_r.right().0 + 0.8,
-                "sidebar row {:?} overflowed sidebar right edge at dpr={dpr} ({:.2} > {:.2})",
-                row.a11y_label,
-                rr.right().0,
-                sb_r.right().0
+                rr.right().0 <= ll_r.right().0 + 0.8,
+                "LeftList row {:?} overflowed right edge at dpr={dpr}",
+                row.a11y_label
             );
         }
 
-        let unified_row = visible_rows
-            .iter()
-            .find(|n| n.a11y_label.as_deref() == Some("Unified PM"))
-            .expect("Unified PM row");
-        let u_rr =
-            node_effective_screen_rect(env.harness.window(), unified_row.id).expect("unified rect");
-        let u_desc = descendants_of(env.harness.window(), unified_row.id);
-
-        let stripe = u_desc
-            .iter()
-            .find(|n| {
-                n.visible
-                    && n.kind == "Box"
-                    && (n.width - 2.0).abs() <= 0.6
-                    && (n.height - 24.0).abs() <= 1.0
-            })
-            .unwrap_or_else(|| {
-                panic!("Unified PM must have absolute 2x24 color stripe at dpr={dpr}")
-            });
-        let stripe_r = node_effective_screen_rect(env.harness.window(), stripe.id)
-            .expect("stripe effective rect");
-        assert!(
-            (stripe_r.origin.x.0 - u_rr.origin.x.0).abs() <= 0.8,
-            "left 2px color stripe must sit flush at row left edge at dpr={dpr} ({:.2} vs {:.2})",
-            stripe_r.origin.x.0,
-            u_rr.origin.x.0
-        );
-
-        assert!(
-            !u_desc.iter().any(|n| {
-                n.visible
-                    && n.kind == "Box"
-                    && (n.width - 14.0).abs() <= 1.5
-                    && (n.height - 14.0).abs() <= 1.5
-            }),
-            "absent chevron on Unified PM must genuinely collapse (display_none) at dpr={dpr}"
-        );
-        assert!(
-            !u_desc.iter().any(|n| {
-                n.visible
-                    && n.kind == "Icon"
-                    && (n.width - 10.0).abs() <= 1.5
-                    && (n.height - 10.0).abs() <= 1.5
-            }),
-            "absent pin icon on Unified PM must genuinely collapse (display_none) at dpr={dpr}"
-        );
-
-        let u_name = u_desc
-            .iter()
-            .find(|n| n.visible && n.text.as_deref() == Some("Unified PM"))
-            .expect("Unified PM label text");
-        let u_name_r =
-            node_effective_screen_rect(env.harness.window(), u_name.id).expect("u_name rect");
-        assert!(
-            (u_name_r.origin.x.0 - (u_rr.origin.x.0 + 8.0)).abs() <= 1.2,
-            "absolute 2px color stripe must consume 0px flex width (name x={:.2}, expected {:.2}) at dpr={dpr}",
-            u_name_r.origin.x.0,
-            u_rr.origin.x.0 + 8.0
-        );
-        assert!(
-            u_name_r.size.width.0 >= 115.0,
-            "Unified PM wallet name width must be >= 115px at dpr={dpr}, got {:.2}",
-            u_name_r.size.width.0
-        );
-
-        let u_ws_text = u_desc
-            .iter()
-            .find(|n| n.visible && n.text.as_deref() == Some("WS"))
-            .expect("Unified PM WS badge text");
-        let u_ws_badge = env
-            .harness
-            .window()
-            .parent(u_ws_text.id)
-            .expect("Unified PM WS badge root");
-        let u_ws_r =
-            node_effective_screen_rect(env.harness.window(), u_ws_badge).expect("u_ws rect");
-        assert!(
-            u_name_r.right().0 <= u_ws_r.origin.x.0 + 0.5,
-            "Unified PM name must not overlap WS badge at dpr={dpr} ({:.2} > {:.2})",
-            u_name_r.right().0,
-            u_ws_r.origin.x.0
-        );
-
-        let alpha_cur = visible_rows
-            .iter()
-            .find(|n| n.a11y_label.as_deref() == Some("Alpha Whale"))
-            .expect("Alpha Whale visible row");
-        let a_desc = descendants_of(env.harness.window(), alpha_cur.id);
-        let a_name = a_desc
-            .iter()
-            .find(|n| n.visible && n.text.as_deref() == Some("Alpha Whale"))
-            .expect("Alpha Whale label");
-        let a_name_r =
-            node_effective_screen_rect(env.harness.window(), a_name.id).expect("a_name rect");
-        assert!(
-            a_name_r.size.width.0 >= 115.0,
-            "Alpha Whale wallet name width (even with chevron + pin + WS badge) must be >= 115px at dpr={dpr}, got {:.2}",
-            a_name_r.size.width.0
-        );
-
-        let bundle_row = visible_rows
-            .iter()
-            .find(|n| n.a11y_label.as_deref() == Some("Core Whales"))
-            .expect("Core Whales bundle row");
-        let b_desc = descendants_of(env.harness.window(), bundle_row.id);
-        assert!(
-            !b_desc
-                .iter()
-                .any(|n| n.visible && matches!(n.text.as_deref(), Some("WS" | "REST"))),
-            "Bundle row must collapse StreamBadge via display_none at dpr={dpr}"
-        );
-        let b_name = b_desc
-            .iter()
-            .find(|n| n.visible && n.text.as_deref() == Some("Core Whales"))
-            .expect("Core Whales label");
-        let b_name_r =
-            node_effective_screen_rect(env.harness.window(), b_name.id).expect("b_name rect");
-        assert!(
-            b_name_r.size.width.0 >= 140.0,
-            "Bundle row name must reclaim collapsed badge width (>= 140px) at dpr={dpr}, got {:.2}",
-            b_name_r.size.width.0
-        );
-
-        let sub_row = visible_rows
-            .iter()
-            .find(|n| {
-                n.a11y_label
-                    .as_deref()
-                    .is_some_and(|l| l.contains("Basis Sub"))
-            })
-            .expect("Basis Sub sub-account row");
-        let s_rr = node_effective_screen_rect(env.harness.window(), sub_row.id).expect("sub rect");
-        let s_desc = descendants_of(env.harness.window(), sub_row.id);
-        assert!(
-            !s_desc
-                .iter()
-                .any(|n| n.visible && matches!(n.text.as_deref(), Some("WS" | "REST"))),
-            "SubAccount row must collapse StreamBadge via display_none at dpr={dpr}"
-        );
-        assert!(
-            !s_desc.iter().any(|n| {
-                n.visible
-                    && n.kind == "Box"
-                    && (n.width - 2.0).abs() <= 0.6
-                    && (n.height - 24.0).abs() <= 1.0
-            }),
-            "SubAccount row must hide left 2px color stripe via display_none at dpr={dpr}"
-        );
-        let s_name = s_desc
-            .iter()
-            .find(|n| n.visible && n.text.as_deref().is_some_and(|t| t.contains("Basis Sub")))
-            .expect("Basis Sub label text");
-        let s_name_r =
-            node_effective_screen_rect(env.harness.window(), s_name.id).expect("s_name rect");
-        assert!(
-            s_name_r.origin.x.0 >= s_rr.origin.x.0 + 16.5,
-            "SubAccount row must use 18px left indent at dpr={dpr} ({:.2} vs {:.2})",
-            s_name_r.origin.x.0,
-            s_rr.origin.x.0
-        );
+        let ll_texts = visible_texts_under(env.harness.window(), ll_host);
+        assert!(ll_texts.iter().any(|t| t == "WS"));
+        assert!(ll_texts.iter().any(|t| t == "PM"));
+        assert!(ll_texts.iter().any(|t| t == "AGT"));
+        assert!(ll_texts.iter().any(|t| t == "SUB"));
     }
 }

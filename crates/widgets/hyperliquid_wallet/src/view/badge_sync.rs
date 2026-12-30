@@ -1,160 +1,74 @@
 use i18n::translate::Translate;
+use market_model::hyperliquid::{HyperliquidUserAbstraction, HyperliquidUserRole};
 use smol_str::SmolStr;
 use ui::{
     app::Window,
-    color::Color,
     context::UiContext,
-    controls::{
-        feedback::{Badge, BadgeTone},
-        text::{RetainedTextHandle, RetainedTextMode},
-    },
-    event::PointerButton,
-    interaction::{EventPhase, Propagation, RoutedEvent},
+    controls::feedback::{Badge, BadgeHandle, BadgeTone},
     math::{LogicalEdges, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
-    theme::{TextRole, Theme},
+    style::{LayoutStyle, VisualStyle},
+    theme::Theme,
     tree::NodeId,
 };
 
 use crate::{
+    analytics::is_unified_or_pm,
     format::format_relative_age,
-    model::{EffectiveStreamKind, StreamHealth, WalletStreamStatus},
+    model::{EffectiveStreamKind, StreamHealth, WalletAccountState, WalletStreamStatus},
 };
 
-const STREAM_BADGE_H_PX: f32 = 20.0;
-const STREAM_BADGE_COMPACT_W_PX: f32 = 44.0;
-const STREAM_BADGE_COMPACT_MAX_CHARS: usize = 4;
-
-fn badge_colors(theme: &Theme, tone: BadgeTone) -> (Color, Color) {
-    let p = theme.palette;
-    match tone {
-        BadgeTone::Neutral => (p.text_secondary, p.control),
-        BadgeTone::Accent => (p.accent, p.accent_soft),
-        BadgeTone::Success => (p.success, p.success_soft),
-        BadgeTone::Up => (p.market_up, p.market_up_soft),
-        BadgeTone::Down => (p.market_down, p.market_down_soft),
-        BadgeTone::Warning => (p.warning, p.warning_soft),
-        BadgeTone::Danger => (p.danger, p.danger_soft),
-        BadgeTone::Info => (p.info, p.info_soft),
-    }
-}
-
-fn compact_root_layout() -> LayoutStyle {
-    LayoutStyle::default()
-        .row()
-        .width(px(STREAM_BADGE_COMPACT_W_PX))
-        .height(px(STREAM_BADGE_H_PX))
-        .align_center()
-        .justify_center()
-        .padding(LogicalEdges::xy(px(4.0), px(0.0)))
-        .flex_shrink(0.0)
-        .overflow_hidden()
-}
-
-fn auto_root_layout() -> LayoutStyle {
-    LayoutStyle::default()
-        .row()
-        .height(px(STREAM_BADGE_H_PX))
-        .align_center()
-        .justify_center()
-        .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-        .flex_shrink(0.0)
-}
-
-fn badge_label_style(theme: &Theme, fg: Color) -> TextStyle {
-    theme
-        .text_style(TextRole::CompactLabel, fg)
-        .tabular()
-        .with_align(TextAlign::Center)
-        .with_wrap(TextWrap::NoWrap)
-        .with_overflow(TextOverflow::Ellipsis)
-        .with_max_lines(Some(1))
-}
+pub const STREAM_BADGE_H_PX: f32 = 16.0;
+pub const STREAM_BADGE_W_PX: f32 = 40.0;
+pub const META_BADGE_H_PX: f32 = 16.0;
+pub const META_BADGE_W_PX: f32 = 34.0;
 
 pub struct StreamBadge {
-    root: NodeId,
-    label: RetainedTextHandle,
-    compact_fixed: bool,
+    badge: BadgeHandle,
     last_label: SmolStr,
     last_tone: BadgeTone,
-    last_bg: Color,
     last_tooltip: SmolStr,
+    visible: bool,
 }
 
 impl StreamBadge {
     pub fn mount(ctx: &mut UiContext<'_>, parent: NodeId) -> Self {
-        let theme_arc = std::sync::Arc::clone(&ctx.theme);
-        let theme: &Theme = &theme_arc;
         let initial_label = SmolStr::new_static("REST");
         let initial_tone = BadgeTone::Info;
-        let (fg, bg) = badge_colors(theme, initial_tone);
-
         let badge = Badge::new(initial_label.clone())
             .tone(initial_tone)
+            .fixed_width(px(STREAM_BADGE_W_PX))
+            .height(px(STREAM_BADGE_H_PX))
             .mount(ctx, parent);
-        let root = badge.root();
-        ctx.set_layout_style(root, compact_root_layout());
-
-        let label_node = ctx
-            .window
-            .children(root)
-            .into_iter()
-            .next()
-            .expect("badge label node");
-        ctx.set_layout_style(label_node, LayoutStyle::default().width_percent(1.0));
-        ctx.window.set_pointer_transparent(label_node, true);
-        let ts = badge_label_style(theme, fg);
-        let mut label = RetainedTextHandle::adopt(
-            label_node,
-            RetainedTextMode::FixedBox,
-            TextRole::CompactLabel,
-            initial_label.clone(),
-            ts.clone(),
-        );
-        label.invalidate_style();
-        label.set_text_content(ctx.window, TextContent::styled(initial_label.clone(), ts));
-
-        ctx.set_cursor(root, Cursor::Default);
-        for phase in [EventPhase::Target, EventPhase::Bubble] {
-            ctx.window.on_event(root, phase, |ev, _| {
-                if matches!(
-                    ev.event,
-                    RoutedEvent::PointerDown {
-                        button: PointerButton::Primary,
-                        ..
-                    } | RoutedEvent::PointerUp {
-                        button: PointerButton::Primary,
-                        ..
-                    } | RoutedEvent::Click {
-                        button: PointerButton::Primary,
-                        ..
-                    }
-                ) {
-                    Propagation::Stop
-                } else {
-                    Propagation::Continue
-                }
-            });
-        }
-
         Self {
-            root,
-            label,
-            compact_fixed: true,
+            badge,
             last_label: initial_label,
             last_tone: initial_tone,
-            last_bg: bg,
             last_tooltip: SmolStr::default(),
+            visible: true,
         }
     }
 
     pub const fn root(&self) -> NodeId {
-        self.root
+        self.badge.root()
     }
 
     pub const fn tone(&self) -> BadgeTone {
         self.last_tone
+    }
+
+    pub fn set_visible(&mut self, window: &mut Window, visible: bool) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        let root = self.badge.root();
+        let _ = window.set_node_opacity_paint_only(root, if visible { 1.0 } else { 0.0 });
+        window.set_pointer_transparent(root, !visible);
+        window.set_a11y_hidden(root, !visible);
+        if !visible && !self.last_tooltip.is_empty() {
+            window.set_tooltip(root, None);
+            self.last_tooltip = SmolStr::default();
+        }
     }
 
     pub fn sync(
@@ -165,70 +79,225 @@ impl StreamBadge {
         now_ms: i64,
         translate: &Translate,
     ) {
+        self.set_visible(window, true);
         let (label_key, tone) = resolve_badge_spec(status);
         let label = translate.text(label_key);
         if self.last_label != label || self.last_tone != tone {
-            let is_compact = label.chars().count() <= STREAM_BADGE_COMPACT_MAX_CHARS;
-            if self.compact_fixed != is_compact {
-                self.compact_fixed = is_compact;
-                let _ = window.set_layout_style(
-                    self.root,
-                    if is_compact {
-                        compact_root_layout()
-                    } else {
-                        auto_root_layout()
-                    },
-                );
-                let _ = window.set_layout_style(
-                    self.label.node(),
-                    if is_compact {
-                        LayoutStyle::default().width_percent(1.0)
-                    } else {
-                        LayoutStyle::default()
-                    },
-                );
-                self.label.invalidate_style();
-            }
-            let (fg, bg) = badge_colors(theme, tone);
-            if self.last_bg != bg {
-                self.last_bg = bg;
-                let _ = window.set_visual_style(
-                    self.root,
-                    VisualStyle::default()
-                        .with_background(bg)
-                        .with_radius(theme.radius.base),
-                );
-            }
-            let ts = badge_label_style(theme, fg);
-            if !is_compact {
-                self.label.invalidate_style();
-            }
-            self.label
-                .set_text_content(window, TextContent::styled(label.clone(), ts));
+            self.badge.set_content(window, label.clone(), tone, theme);
             self.last_label = label;
             self.last_tone = tone;
         }
-
         let tip = build_stream_tooltip(status, now_ms, translate);
         if self.last_tooltip != tip {
-            window.set_tooltip(self.root, Some(tip.clone()));
+            window.set_tooltip(self.badge.root(), Some(tip.clone()));
             self.last_tooltip = tip;
         }
     }
 
     pub fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
-        let (fg, bg) = badge_colors(theme, self.last_tone);
-        self.last_bg = bg;
-        let _ = window.set_visual_style(
-            self.root,
-            VisualStyle::default()
-                .with_background(bg)
-                .with_radius(theme.radius.base),
+        self.badge
+            .set_content(window, self.last_label.clone(), self.last_tone, theme);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MetaBadgeSpec {
+    pub label_key: &'static str,
+    pub tip_key: &'static str,
+    pub tone: BadgeTone,
+}
+
+pub fn resolve_account_meta_badges(
+    state: Option<&WalletAccountState>,
+    is_sub_account: bool,
+) -> (Option<MetaBadgeSpec>, Option<MetaBadgeSpec>) {
+    let mode_badge = state.and_then(|st| {
+        if st.abstraction == HyperliquidUserAbstraction::PortfolioMargin
+            || st
+                .spot_state
+                .as_ref()
+                .is_some_and(|s| s.portfolio_margin_enabled)
+        {
+            Some(MetaBadgeSpec {
+                label_key: "widget.hyperliquid_wallet.stream.meta_short_pm",
+                tip_key: "widget.hyperliquid_wallet.stream.meta_tip_pm",
+                tone: BadgeTone::Accent,
+            })
+        } else if is_unified_or_pm(st.abstraction, st.spot_state.as_ref()) {
+            Some(MetaBadgeSpec {
+                label_key: "widget.hyperliquid_wallet.stream.meta_short_uni",
+                tip_key: "widget.hyperliquid_wallet.stream.meta_tip_uni",
+                tone: BadgeTone::Info,
+            })
+        } else {
+            None
+        }
+    });
+
+    let role_badge = if is_sub_account {
+        Some(MetaBadgeSpec {
+            label_key: "widget.hyperliquid_wallet.stream.meta_short_sub",
+            tip_key: "widget.hyperliquid_wallet.stream.meta_tip_sub",
+            tone: BadgeTone::Neutral,
+        })
+    } else {
+        state.and_then(|st| match st.role {
+            Some(HyperliquidUserRole::Vault) => Some(MetaBadgeSpec {
+                label_key: "widget.hyperliquid_wallet.stream.meta_short_vault",
+                tip_key: "widget.hyperliquid_wallet.stream.meta_tip_vault",
+                tone: BadgeTone::Info,
+            }),
+            Some(HyperliquidUserRole::SubAccount { .. }) => Some(MetaBadgeSpec {
+                label_key: "widget.hyperliquid_wallet.stream.meta_short_sub",
+                tip_key: "widget.hyperliquid_wallet.stream.meta_tip_sub",
+                tone: BadgeTone::Neutral,
+            }),
+            Some(HyperliquidUserRole::Agent { .. }) => Some(MetaBadgeSpec {
+                label_key: "widget.hyperliquid_wallet.stream.meta_short_agent",
+                tip_key: "widget.hyperliquid_wallet.stream.meta_tip_agent",
+                tone: BadgeTone::Warning,
+            }),
+            _ => None,
+        })
+    };
+
+    match (mode_badge, role_badge) {
+        (Some(a), Some(b)) => (Some(a), Some(b)),
+        (Some(a), None) => (Some(a), None),
+        (None, Some(b)) => (Some(b), None),
+        (None, None) => (None, None),
+    }
+}
+
+struct MetaBadgeSlot {
+    badge: BadgeHandle,
+    visible: bool,
+    last_label: SmolStr,
+    last_tone: BadgeTone,
+    last_tip: SmolStr,
+}
+
+impl MetaBadgeSlot {
+    fn mount(ctx: &mut UiContext<'_>, parent: NodeId) -> Self {
+        let badge = Badge::new(SmolStr::new_static(""))
+            .tone(BadgeTone::Neutral)
+            .fixed_width(px(META_BADGE_W_PX))
+            .height(px(META_BADGE_H_PX))
+            .mount(ctx, parent);
+        let root = badge.root();
+        let _ = ctx.window.set_node_opacity_paint_only(root, 0.0);
+        ctx.window.set_pointer_transparent(root, true);
+        ctx.window.set_a11y_hidden(root, true);
+        Self {
+            badge,
+            visible: false,
+            last_label: SmolStr::default(),
+            last_tone: BadgeTone::Neutral,
+            last_tip: SmolStr::default(),
+        }
+    }
+
+    fn sync(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        spec: Option<MetaBadgeSpec>,
+        translate: &Translate,
+    ) {
+        let root = self.badge.root();
+        let Some(spec) = spec else {
+            if self.visible {
+                self.visible = false;
+                let _ = window.set_node_opacity_paint_only(root, 0.0);
+                window.set_pointer_transparent(root, true);
+                window.set_a11y_hidden(root, true);
+                if !self.last_tip.is_empty() {
+                    window.set_tooltip(root, None);
+                    self.last_tip = SmolStr::default();
+                }
+            }
+            return;
+        };
+
+        if !self.visible {
+            self.visible = true;
+            let _ = window.set_node_opacity_paint_only(root, 1.0);
+            window.set_pointer_transparent(root, false);
+            window.set_a11y_hidden(root, false);
+        }
+        let label = translate.text(spec.label_key);
+        if self.last_label != label || self.last_tone != spec.tone {
+            self.badge
+                .set_content(window, label.clone(), spec.tone, theme);
+            self.last_label = label;
+            self.last_tone = spec.tone;
+        }
+        let tip = translate.text(spec.tip_key);
+        if self.last_tip != tip {
+            window.set_tooltip(root, Some(tip.clone()));
+            self.last_tip = tip;
+        }
+    }
+
+    fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+        self.badge
+            .set_content(window, self.last_label.clone(), self.last_tone, theme);
+    }
+}
+
+pub struct WalletMetaBadges {
+    root: NodeId,
+    slot_0: MetaBadgeSlot,
+    slot_1: MetaBadgeSlot,
+}
+
+impl WalletMetaBadges {
+    pub fn mount(ctx: &mut UiContext<'_>, parent: NodeId) -> Self {
+        let gap = ctx.theme.spacing.xs;
+        let root = ctx.mount_box(
+            parent,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(gap, px(0.0))
+                .padding(LogicalEdges::ZERO)
+                .flex_shrink(0.0),
+            VisualStyle::default(),
         );
-        let ts = badge_label_style(theme, fg);
-        self.label.invalidate_style();
-        self.label
-            .set_text_content(window, TextContent::styled(self.last_label.clone(), ts));
+        let slot_0 = MetaBadgeSlot::mount(ctx, root);
+        let slot_1 = MetaBadgeSlot::mount(ctx, root);
+        Self {
+            root,
+            slot_0,
+            slot_1,
+        }
+    }
+
+    pub const fn root(&self) -> NodeId {
+        self.root
+    }
+
+    pub fn sync(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        state: Option<&WalletAccountState>,
+        is_sub_account: bool,
+        translate: &Translate,
+    ) {
+        let (b0, b1) = resolve_account_meta_badges(state, is_sub_account);
+        self.slot_0.sync(window, theme, b0, translate);
+        self.slot_1.sync(window, theme, b1, translate);
+    }
+
+    pub fn hide(&mut self, window: &mut Window, theme: &Theme, translate: &Translate) {
+        self.slot_0.sync(window, theme, None, translate);
+        self.slot_1.sync(window, theme, None, translate);
+    }
+
+    pub fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+        self.slot_0.sync_theme(window, theme);
+        self.slot_1.sync_theme(window, theme);
     }
 }
 
@@ -298,7 +367,7 @@ pub fn build_stream_tooltip(
             ),
             EffectiveStreamKind::RestFocused => translate.format(
                 "widget.hyperliquid_wallet.stream.tooltip_rest_focused",
-                &[("age", &age.as_str())],
+                &[("used", &used), ("max", &max), ("age", &age.as_str())],
             ),
             EffectiveStreamKind::RestBackground => translate.format(
                 "widget.hyperliquid_wallet.stream.tooltip_rest_background",

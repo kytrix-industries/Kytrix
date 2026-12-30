@@ -1,5 +1,11 @@
 use ahash::AHashMap;
-use ui::{color::Color, math::clamp_f64, theme::TerminalPalette};
+use ui::{
+    app::Window,
+    color::Color,
+    controls::row_flash::{RowFlashHandle, RowFlashSpec},
+    math::clamp_f64,
+    theme::{TerminalPalette, Theme},
+};
 
 use crate::model::RowKey;
 
@@ -209,5 +215,53 @@ impl TickFlashTracker {
 
         self.last_reconciled_seq = self.seq;
         self.prune(now_s);
+    }
+}
+
+pub(crate) fn apply_row_flash_action(
+    window: &mut Window,
+    flash: &mut RowFlashHandle,
+    theme: &Theme,
+    action: SlotFlashAction,
+) {
+    match action {
+        SlotFlashAction::TriggerFresh {
+            direction,
+            peak_opacity,
+            duration_s,
+        } => {
+            let color = direction.color(&theme.palette);
+            flash.trigger(
+                window,
+                Some(color),
+                RowFlashSpec {
+                    peak_opacity,
+                    rest_opacity: 0.0,
+                    duration_s,
+                },
+            );
+        }
+        SlotFlashAction::TransferRemaining {
+            direction,
+            from_opacity,
+            remaining_s,
+        } => {
+            let color = direction.color(&theme.palette);
+            flash.trigger(
+                window,
+                Some(color),
+                RowFlashSpec {
+                    peak_opacity: from_opacity,
+                    rest_opacity: 0.0,
+                    duration_s: remaining_s.max(0.01),
+                },
+            );
+        }
+        SlotFlashAction::KeepRunning => {}
+        SlotFlashAction::EnsureOff => {
+            if window.node_motion(flash.node()).opacity.unwrap_or(0.0) > 0.001 {
+                flash.reset(window, 0.0);
+            }
+        }
     }
 }

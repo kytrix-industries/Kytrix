@@ -26,7 +26,7 @@ use crate::{
         ImeClause, ImeClauseKind, ImeEvent, ImePreedit, InputKind, KeyCode, Modifiers,
         WindowBackdropMode,
     },
-    headless::{HeadlessRenderer, node_text_style},
+    headless::{HeadlessApp, HeadlessBackend, HeadlessRenderer, node_text_style},
     layout::{LayoutStore, scale_taffy_style, snap_centered_icon_px},
     math::{
         Affine2D, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, ScaleFactor, Vec2, clamp_f32,
@@ -1333,12 +1333,13 @@ fn a11y_projector_incremental_dirty_and_focus() {
 
     let texts = TextStore::default();
     let scroll = ScrollStore::new();
+    let timeline = AnimationTimeline::default();
     let mut focus = crate::interaction::FocusManager::default();
     let mut proj = A11yProjector::default();
     proj.activate();
     assert!(from_a11y_id(&dom, accesskit::NodeId(0)).is_none());
     assert!(
-        proj.build_update(&mut dom, &texts, &scroll, &focus)
+        proj.build_update(&mut dom, &texts, &scroll, &focus, &timeline)
             .is_some()
     );
 
@@ -1362,12 +1363,12 @@ fn a11y_projector_incremental_dirty_and_focus() {
     let _ = dom.set_layout_style(c2, Rc::new(LayoutStyle::default().display_none()));
     let _ = dom.reparent(c3, p2);
     assert!(
-        proj.build_update(&mut dom, &texts, &scroll, &focus)
+        proj.build_update(&mut dom, &texts, &scroll, &focus, &timeline)
             .is_some()
     );
     dom.mark_dirty(c4, DirtyFlags::A11Y);
     assert!(
-        proj.build_update(&mut dom, &texts, &scroll, &focus)
+        proj.build_update(&mut dom, &texts, &scroll, &focus, &timeline)
             .is_some()
     );
     let _ = dom.remove_subtree(c5_scroll);
@@ -1375,7 +1376,7 @@ fn a11y_projector_incremental_dirty_and_focus() {
     let _ = dom.remove_subtree(c2);
     let _ = focus.focus(&dom, c1, false);
     assert!(
-        proj.build_update(&mut dom, &texts, &scroll, &focus)
+        proj.build_update(&mut dom, &texts, &scroll, &focus, &timeline)
             .is_some()
     );
 }
@@ -4289,8 +4290,9 @@ fn a11y_scroll_affine_nearest_visible_and_large_child_diff() {
         kids.push(k);
     }
 
+    let mut timeline = AnimationTimeline::default();
     let first = proj
-        .build_update(&mut tree, &texts, &scroll, &focus)
+        .build_update(&mut tree, &texts, &scroll, &focus, &timeline)
         .expect("init");
     assert!(first.nodes.len() >= 13);
 
@@ -4299,12 +4301,29 @@ fn a11y_scroll_affine_nearest_visible_and_large_child_diff() {
     }
     tree.mark_dirty(sc, DirtyFlags::A11Y);
     let upd_scroll = proj
-        .build_update(&mut tree, &texts, &scroll, &focus)
+        .build_update(&mut tree, &texts, &scroll, &focus, &timeline)
         .expect("scroll update");
     assert_eq!(upd_scroll.nodes.len(), 1);
     let (_, sc_node) = &upd_scroll.nodes[0];
     let xf = sc_node.transform().expect("scroll transform");
     assert_eq!(xf.as_coeffs(), [1.0, 0.0, 0.0, 1.0, -12.0, -36.0]);
+
+    let moved_kid = kids[5];
+    timeline.set_scalar(moved_kid, PropertyKind::TranslateX, 42.0);
+    timeline.set_scalar(moved_kid, PropertyKind::TranslateY, 84.0);
+    tree.mark_dirty(moved_kid, DirtyFlags::A11Y);
+    let upd_motion = proj
+        .build_update(&mut tree, &texts, &scroll, &focus, &timeline)
+        .expect("motion update");
+    let (_, mk_node) = upd_motion
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == crate::a11y::to_a11y_id(moved_kid))
+        .expect("moved kid a11y node");
+    assert_eq!(
+        mk_node.transform().expect("motion transform").as_coeffs(),
+        [1.0, 0.0, 0.0, 1.0, 42.0, 84.0]
+    );
 
     for &k in &kids[..4] {
         let _ = tree.remove_subtree(k);
@@ -4321,7 +4340,7 @@ fn a11y_scroll_affine_nearest_visible_and_large_child_diff() {
     }
     tree.mark_dirty(sc, DirtyFlags::A11Y);
     let upd_diff = proj
-        .build_update(&mut tree, &texts, &scroll, &focus)
+        .build_update(&mut tree, &texts, &scroll, &focus, &timeline)
         .expect("large child diff");
     assert!(upd_diff.nodes.len() >= 5);
 
@@ -4342,7 +4361,7 @@ fn a11y_scroll_affine_nearest_visible_and_large_child_diff() {
         )
         .expect("leaf");
     tree.mark_dirty(leaf, DirtyFlags::A11Y);
-    let _ = proj.build_update(&mut tree, &texts, &scroll, &focus);
+    let _ = proj.build_update(&mut tree, &texts, &scroll, &focus, &timeline);
 }
 
 #[test]
@@ -4657,4 +4676,133 @@ fn tooltip_when_truncated_lifecycle_and_debug() {
     win.set_tooltip_when_truncated(non_text_box, non_text_box, None);
     win.remove_node(long_box);
     win.set_tooltip_when_truncated(long_box, long_lbl, Some("Dead".into()));
+}
+
+#[test]
+fn layout_hidden_subtree_settled_skips_resizes_and_reinvalidates_on_mutation_scale_and_show() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "layout-hidden-settled",
+            LogicalSize::new(px(640.0), px(400.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+
+    let (outer_hidden, inner_hidden, visible_box) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let visible_box = ctx.mount_box_plain(
+            root,
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(40.0))
+                .flex_shrink(0.0),
+        );
+        let outer_hidden = ctx.mount_box_plain(
+            root,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_grow(1.0),
+        );
+        let inner_hidden = ctx.mount_box_plain(outer_hidden, LayoutStyle::default().display_none());
+        let _nested_leaf = ctx.mount_box_plain(
+            inner_hidden,
+            LayoutStyle::default().size(px(20.0), px(20.0)),
+        );
+        for _ in 0..8 {
+            let child = ctx.mount_box_plain(
+                outer_hidden,
+                LayoutStyle::default().size(px(60.0), px(24.0)),
+            );
+            let _ = ctx.mount_box_plain(child, LayoutStyle::default().size(px(16.0), px(16.0)));
+        }
+        (outer_hidden, inner_hidden, visible_box)
+    };
+    let _ = app.step_window(wid, 16.0).expect("initial");
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        let _ = w.set_layout_style(outer_hidden, LayoutStyle::default().display_none());
+    }
+    let hide_out = app.step_window(wid, 16.0).expect("hide");
+    assert!(hide_out.did_layout);
+    assert_eq!(
+        app.window(wid)
+            .expect("w")
+            .node_screen_rect(outer_hidden)
+            .size
+            .width
+            .0,
+        0.0
+    );
+
+    app.resize_window(
+        wid,
+        LogicalSize::new(px(480.0), px(320.0)),
+        ScaleFactor::ONE,
+    );
+    let resize_out = app.step_window(wid, 16.0).expect("resize while hidden");
+    assert!(resize_out.did_layout);
+    assert!(resize_out.layout_report.nodes_snapped < 10);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        let _ = w.set_layout_style(
+            visible_box,
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(72.0))
+                .flex_shrink(0.0),
+        );
+    }
+    let shift_out = app.step_window(wid, 16.0).expect("shift parent origin");
+    assert!(shift_out.did_layout);
+    assert!(shift_out.layout_report.nodes_snapped < 10);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        let _ = w.set_layout_style(
+            inner_hidden,
+            LayoutStyle::default().size(px(30.0), px(30.0)),
+        );
+    }
+    app.resize_window(
+        wid,
+        LogicalSize::new(px(520.0), px(340.0)),
+        ScaleFactor::ONE,
+    );
+    let mutate_out = app
+        .step_window(wid, 16.0)
+        .expect("mutate descendant inside hidden");
+    assert!(mutate_out.did_layout);
+
+    app.resize_window(
+        wid,
+        LogicalSize::new(px(520.0), px(340.0)),
+        ScaleFactor::new(2.0),
+    );
+    let scale_out = app.step_window(wid, 16.0).expect("scale change");
+    assert!(scale_out.did_layout);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        let _ = w.set_layout_style(
+            outer_hidden,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_grow(1.0),
+        );
+    }
+    let show_out = app.step_window(wid, 16.0).expect("reshow");
+    assert!(show_out.did_layout);
+    let shown_r = app.window(wid).expect("w").node_screen_rect(outer_hidden);
+    assert!(shown_r.size.width.0 > 400.0);
+    assert!(shown_r.size.height.0 > 200.0);
+    let inner_r = app.window(wid).expect("w").node_screen_rect(inner_hidden);
+    assert!((inner_r.size.width.0 - 30.0).abs() <= 1.0);
 }

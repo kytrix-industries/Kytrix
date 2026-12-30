@@ -285,15 +285,11 @@ fn closing_leg_flip_attribution_and_liq_distance_bands() {
         AnalyticsScopeMode::TotalAccount,
         now,
         &|_| None,
-        true,
-        false,
     );
     assert!((out.scorecard.long_pnl - 1_500.0).abs() < 1e-6);
     assert!((out.scorecard.short_pnl - (-400.0)).abs() < 1e-6);
     assert!((out.scorecard.net_pnl - (1_100.0 - 35.0)).abs() < 1e-6);
     assert!(out.scorecard.has_cashflow_distortion);
-    assert!(out.scorecard.fills_truncated);
-    assert!(!out.scorecard.orders_truncated);
 
     assert_eq!(
         liq_distance_pct(PositionSide::Long, 100.0, Some(96.0)),
@@ -384,8 +380,6 @@ proptest! {
             AnalyticsScopeMode::TotalAccount,
             base_ts + 1_000,
             &|_| None,
-            false,
-            false,
         );
         let sum_coins: f64 = out.coin_attribution.iter().map(|c| c.net_pnl).sum();
         let sum_days: f64 = out.daily_pnl.iter().map(|d| d.net_pnl).sum();

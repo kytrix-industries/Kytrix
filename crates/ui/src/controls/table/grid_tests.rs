@@ -655,3 +655,58 @@ fn table_hover_and_hover_move_forward_cursor_coordinates() {
     assert_eq!(hovers.borrow().as_slice(), &[Some((10, 0, p1))]);
     assert_eq!(moves.borrow().as_slice(), &[(10, 0, p2)]);
 }
+
+#[test]
+fn table_viewport_hint_and_hidden_header_skip_sync() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "table-hint-hidden-hdr",
+            LogicalSize::new(px(640.0), px(360.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let cols = vec![
+        ColumnSpec::fixed("a", "A", 120.0),
+        ColumnSpec::fixed("b", "B", 120.0),
+    ];
+    let mut table = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let cfg = TableConfig::<u64>::new("HintTable", cols)
+            .row_height(28.0)
+            .header_height(24.0)
+            .breakpoints(TableBreakpoints {
+                compact_below: Some(460.0),
+                compact_row_height: Some(48.0),
+            });
+        Table::<u64, DualRowSlot>::mount(&mut ctx, root, cfg)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    let keys: Vec<u64> = (0..40).collect();
+    let mut binds = 0usize;
+    {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        table.set_viewport_hint(Some((380.0, 240.0)), Some(240.0));
+        if let Some(hdr) = table.header_node() {
+            let _ = ctx
+                .window
+                .set_layout_style(hdr, LayoutStyle::default().display_none());
+        }
+        table.sync_rows(&mut ctx, &keys, |i| (i, i), &mut binds);
+        assert!(table.is_compact());
+        table.set_viewport_hint(Some((f32::NAN, 200.0)), None);
+        table.set_viewport_hint(None, None);
+    }
+    let _ = app.step_window(wid, 16.0).expect("step");
+    {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        table.sync_rows(&mut ctx, &keys, |i| (i, i), &mut binds);
+        assert!(!table.is_compact());
+    }
+}

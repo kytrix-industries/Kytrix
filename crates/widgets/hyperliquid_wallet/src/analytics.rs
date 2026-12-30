@@ -367,14 +367,8 @@ pub fn compute_wallet_metrics(
 
 pub fn aggregate_wallet_metrics<'a>(
     wallets: impl IntoIterator<Item = &'a WalletComputedMetrics>,
-    any_fills_truncated: bool,
-    any_orders_truncated: bool,
 ) -> ScopeAggregateSnapshot {
-    let mut agg = ScopeAggregateSnapshot {
-        any_fills_truncated,
-        any_orders_truncated,
-        ..ScopeAggregateSnapshot::default()
-    };
+    let mut agg = ScopeAggregateSnapshot::default();
     for m in wallets {
         agg.wallet_count += 1;
         agg.total_equity += m.total_equity;
@@ -460,8 +454,6 @@ pub struct PerformanceScorecard {
     pub period_volume: f64,
     pub period_roi_pct: Option<f64>,
     pub has_cashflow_distortion: bool,
-    pub fills_truncated: bool,
-    pub orders_truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -616,8 +608,6 @@ pub fn compute_portfolio_analytics(
     scope_mode: AnalyticsScopeMode,
     now_ms: i64,
     price_lookup: &dyn Fn(&str) -> Option<f64>,
-    fills_truncated: bool,
-    orders_truncated: bool,
 ) -> PortfolioAnalyticsOutput {
     let cutoff_ms = range.duration_ms().map(|dur| now_ms.saturating_sub(dur));
     let in_window = |ts_ms: i64| cutoff_ms.is_none_or(|c| ts_ms >= c);
@@ -861,8 +851,6 @@ pub fn compute_portfolio_analytics(
             period_volume: portfolio_volume.unwrap_or(period_volume),
             period_roi_pct,
             has_cashflow_distortion,
-            fills_truncated,
-            orders_truncated,
         },
         equity_series,
         cum_pnl_series,

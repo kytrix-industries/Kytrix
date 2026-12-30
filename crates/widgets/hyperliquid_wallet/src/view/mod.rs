@@ -1,8 +1,11 @@
 pub mod actions;
 pub mod analytics;
 pub mod badge_sync;
+pub mod left_list;
+pub mod master_cards;
+pub mod master_table;
 pub mod modals;
-pub mod overview;
+pub mod preview_card;
 pub mod projections;
 pub mod shell;
 pub mod table;

@@ -1,11 +1,11 @@
-use data_core::address::EvmAddress;
 use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
 use widget::persistence::{WidgetConfig, WidgetConfigSchemaVersion};
 
-use crate::address_book::{AddressBookDocument, BundleId};
+use crate::model::MasterSortColumn;
 
 pub const HYPERLIQUID_WALLET_SCHEMA_VERSION: WidgetConfigSchemaVersion =
-    WidgetConfigSchemaVersion::new(3);
+    WidgetConfigSchemaVersion::new(4);
 
 pub const MIN_ALERT_NOTIONAL_USD: u64 = 100;
 pub const MAX_ALERT_NOTIONAL_USD: u64 = 100_000_000;
@@ -26,52 +26,10 @@ const fn default_min_notional_usd() -> u64 {
     DEFAULT_ALERT_NOTIONAL_USD
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ActiveScope {
-    #[default]
-    AllWallets,
-    Bundle {
-        bundle_id: BundleId,
-    },
-    Wallet {
-        address: EvmAddress,
-        #[serde(default)]
-        sub_account: Option<EvmAddress>,
-        #[serde(default)]
-        merge_sub_accounts: bool,
-    },
-}
-
-impl ActiveScope {
-    pub const fn focused_wallet(&self) -> Option<EvmAddress> {
-        match self {
-            Self::Wallet {
-                address,
-                sub_account,
-                ..
-            } => match sub_account {
-                Some(sub) => Some(*sub),
-                None => Some(*address),
-            },
-            Self::AllWallets | Self::Bundle { .. } => None,
-        }
-    }
-
-    pub const fn is_all_wallets(&self) -> bool {
-        matches!(self, Self::AllWallets)
-    }
-
-    pub const fn is_single_wallet(&self) -> bool {
-        matches!(self, Self::Wallet { .. })
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DomainTab {
     #[default]
-    Overview,
     Positions,
     Orders,
     Activity,
@@ -79,8 +37,7 @@ pub enum DomainTab {
 }
 
 impl DomainTab {
-    pub const ALL: [Self; 5] = [
-        Self::Overview,
+    pub const ALL: [Self; 4] = [
         Self::Positions,
         Self::Orders,
         Self::Activity,
@@ -89,28 +46,25 @@ impl DomainTab {
 
     pub const fn index(self) -> usize {
         match self {
-            Self::Overview => 0,
-            Self::Positions => 1,
-            Self::Orders => 2,
-            Self::Activity => 3,
-            Self::Analytics => 4,
+            Self::Positions => 0,
+            Self::Orders => 1,
+            Self::Activity => 2,
+            Self::Analytics => 3,
         }
     }
 
     pub const fn from_index(index: usize) -> Option<Self> {
         match index {
-            0 => Some(Self::Overview),
-            1 => Some(Self::Positions),
-            2 => Some(Self::Orders),
-            3 => Some(Self::Activity),
-            4 => Some(Self::Analytics),
+            0 => Some(Self::Positions),
+            1 => Some(Self::Orders),
+            2 => Some(Self::Activity),
+            3 => Some(Self::Analytics),
             _ => None,
         }
     }
 
     pub const fn label_key(self) -> &'static str {
         match self {
-            Self::Overview => "widget.hyperliquid_wallet.tabs.overview",
             Self::Positions => "widget.hyperliquid_wallet.tabs.positions",
             Self::Orders => "widget.hyperliquid_wallet.tabs.orders",
             Self::Activity => "widget.hyperliquid_wallet.tabs.activity",
@@ -342,7 +296,6 @@ pub struct SortSpec {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TableKind {
-    Overview,
     Perps,
     Spot,
     VaultsAndStaking,
@@ -350,6 +303,7 @@ pub enum TableKind {
     OpenOrders,
     Twap,
     HistoricalOrders,
+    LiveFeed,
     Fills,
     Funding,
     Ledger,
@@ -358,7 +312,6 @@ pub enum TableKind {
 impl TableKind {
     pub const fn max_columns(self) -> u8 {
         match self {
-            Self::Overview => 9,
             Self::Perps => 13,
             Self::Spot => 8,
             Self::VaultsAndStaking => 6,
@@ -366,6 +319,7 @@ impl TableKind {
             Self::OpenOrders => 10,
             Self::Twap => 9,
             Self::HistoricalOrders => 8,
+            Self::LiveFeed => 7,
             Self::Fills => 9,
             Self::Funding => 6,
             Self::Ledger => 7,
@@ -376,7 +330,6 @@ impl TableKind {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TableSortPrefs {
-    pub overview: Option<SortSpec>,
     pub perps: Option<SortSpec>,
     pub spot: Option<SortSpec>,
     pub vaults_staking: Option<SortSpec>,
@@ -392,7 +345,7 @@ pub struct TableSortPrefs {
 impl TableSortPrefs {
     pub const fn get(&self, table: TableKind) -> Option<SortSpec> {
         match table {
-            TableKind::Overview => self.overview,
+            TableKind::LiveFeed => None,
             TableKind::Perps => self.perps,
             TableKind::Spot => self.spot,
             TableKind::VaultsAndStaking => self.vaults_staking,
@@ -407,9 +360,12 @@ impl TableSortPrefs {
     }
 
     pub fn set(&mut self, table: TableKind, spec: Option<SortSpec>) {
+        if matches!(table, TableKind::LiveFeed) {
+            return;
+        }
         let valid = spec.filter(|s| s.column < table.max_columns());
         match table {
-            TableKind::Overview => self.overview = valid,
+            TableKind::LiveFeed => {}
             TableKind::Perps => self.perps = valid,
             TableKind::Spot => self.spot = valid,
             TableKind::VaultsAndStaking => self.vaults_staking = valid,
@@ -424,6 +380,12 @@ impl TableSortPrefs {
     }
 
     pub fn toggle_column(&mut self, table: TableKind, column: u8) -> SortSpec {
+        if matches!(table, TableKind::LiveFeed) {
+            return SortSpec {
+                column: 0,
+                direction: SortDirection::Desc,
+            };
+        }
         let clamped = column.min(table.max_columns().saturating_sub(1));
         let next = match self.get(table) {
             Some(prev) if prev.column == clamped => SortSpec {
@@ -440,7 +402,6 @@ impl TableSortPrefs {
     }
 
     pub fn sanitize(&mut self) {
-        sanitize_sort_slot(&mut self.overview, TableKind::Overview);
         sanitize_sort_slot(&mut self.perps, TableKind::Perps);
         sanitize_sort_slot(&mut self.spot, TableKind::Spot);
         sanitize_sort_slot(&mut self.vaults_staking, TableKind::VaultsAndStaking);
@@ -521,9 +482,12 @@ impl AlertConfig {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HyperliquidWalletConfig {
-    pub scope: ActiveScope,
-    pub active_tab: DomainTab,
     pub overview_view_mode: OverviewViewMode,
+    pub master_sort_column: Option<MasterSortColumn>,
+    pub master_sort_dir: SortDirection,
+    pub master_tag_filter: Option<SmolStr>,
+    pub bundles_collapsed: bool,
+    pub wallets_collapsed: bool,
     pub positions_subtab: PositionsSubTab,
     pub orders_subtab: OrdersSubTab,
     pub activity_subtab: ActivitySubTab,
@@ -532,8 +496,6 @@ pub struct HyperliquidWalletConfig {
     pub analytics_scope: AnalyticsScopeMode,
     pub analytics_show_drawdown: bool,
     pub history_window: HistoryWindow,
-    pub sidebar_collapsed: bool,
-    pub privacy_mode: bool,
     pub dust_filter: DustFilter,
     pub alerts: AlertConfig,
     pub sort_prefs: TableSortPrefs,
@@ -543,19 +505,26 @@ impl HyperliquidWalletConfig {
     pub fn sanitize(&mut self) {
         self.alerts.sanitize();
         self.sort_prefs.sanitize();
+        if let Some(tag) = &self.master_tag_filter
+            && tag.trim().is_empty()
+        {
+            self.master_tag_filter = None;
+        }
     }
 
-    pub fn reconcile_scope(&mut self, book: &AddressBookDocument) -> bool {
-        let valid = match &self.scope {
-            ActiveScope::AllWallets => true,
-            ActiveScope::Bundle { bundle_id } => book.bundle(bundle_id).is_some(),
-            ActiveScope::Wallet { address, .. } => book.wallet(*address).is_some(),
-        };
-        if !valid {
-            self.scope = ActiveScope::AllWallets;
-            true
-        } else {
-            false
+    pub fn cycle_master_sort(&mut self, column: MasterSortColumn) {
+        match (self.master_sort_column, self.master_sort_dir) {
+            (Some(c), SortDirection::Desc) if c == column => {
+                self.master_sort_dir = SortDirection::Asc;
+            }
+            (Some(c), SortDirection::Asc) if c == column => {
+                self.master_sort_column = None;
+                self.master_sort_dir = SortDirection::Desc;
+            }
+            _ => {
+                self.master_sort_column = Some(column);
+                self.master_sort_dir = SortDirection::Desc;
+            }
         }
     }
 }

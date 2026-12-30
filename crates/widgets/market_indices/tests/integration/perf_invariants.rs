@@ -443,7 +443,20 @@ fn inv_15_grid_scroll_zero_node_churn() {
 
     for i in 0..12 {
         let dy = if i < 6 { 180.0 } else { -180.0 };
-        h.wheel_px(cx, cy, 0.0, dy, Modifiers::empty());
+        h.headless.inject_input(
+            h.win,
+            InputKind::Scroll {
+                position: LogicalPoint::new(px(cx), px(cy)),
+                delta: ui::event::ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(dy))),
+                phase: ui::event::ScrollPhase::Update,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(
+            !out.did_layout,
+            "inv_15 steady grid scroll step {i} expected zero layout, got {out:?}"
+        );
         assert_eq!(h.dom_nodes().len(), base_nodes);
         assert_eq!(
             widget_ref(&h, &pane_id)

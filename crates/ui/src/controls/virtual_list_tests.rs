@@ -1639,3 +1639,75 @@ fn virtual_list_hover_move_scrollbar_suppression_and_cursor_follow_hover_card() 
     );
     assert_eq!(hover_events.borrow().last().copied(), Some(None));
 }
+
+#[test]
+fn virtual_list_viewport_height_hint_controls_uniform_and_variable_sync() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "vl-vh-hint",
+            LogicalSize::new(px(360.0), px(300.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+
+    let (mut uni, mut var) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let h1 = ctx.mount_box_plain(
+            root,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .height(px(150.0)),
+        );
+        let h2 = ctx.mount_box_plain(
+            root,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .height(px(150.0)),
+        );
+        let uni = VirtualList::<u64, DemoRowSlot>::mount(
+            &mut ctx,
+            h1,
+            VirtualListConfig::new("uni-hint")
+                .extent(RowExtent::Uniform(25.0))
+                .overscan(0),
+        );
+        let var = VirtualList::<u64, DemoRowSlot>::mount(
+            &mut ctx,
+            h2,
+            VirtualListConfig::new("var-hint")
+                .extent(RowExtent::Variable)
+                .overscan(0),
+        );
+        (uni, var)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+    let keys: Vec<u64> = (0..30).collect();
+    let heights = vec![25.0f32; 30];
+    let mut binds = 0usize;
+    {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        uni.set_viewport_height_hint(Some(75.0));
+        uni.sync_uniform(&mut ctx, &keys, |_| ("u", 0.0), &mut binds);
+        assert_eq!(uni.viewport_height(), 75.0);
+        assert_eq!(uni.visible_range(), 0..3);
+
+        var.set_viewport_height_hint(Some(50.0));
+        var.sync_variable(&mut ctx, &keys, &heights, &[], |_| ("v", 0.0), &mut binds);
+        assert_eq!(var.viewport_height(), 50.0);
+        assert_eq!(var.visible_range(), 0..2);
+
+        uni.set_viewport_height_hint(Some(f32::NAN));
+        uni.sync_uniform(&mut ctx, &keys, |_| ("u", 0.0), &mut binds);
+        assert!((uni.viewport_height() - 150.0).abs() <= 1.0);
+        var.set_viewport_height_hint(None);
+        var.sync_variable(&mut ctx, &keys, &heights, &[], |_| ("v", 0.0), &mut binds);
+        assert!((var.viewport_height() - 150.0).abs() <= 1.0);
+    }
+}

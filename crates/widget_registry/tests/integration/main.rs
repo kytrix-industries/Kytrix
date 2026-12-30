@@ -94,9 +94,11 @@ fn catalogue_registers_all_20_active_widgets_and_matches_crates_on_disk() {
 
     for reg in registry.iter() {
         let desc = reg.descriptor();
-        let expected_schema = if matches!(
+        let expected_schema = if desc.id.as_str() == "kytrix.hyperliquid_wallet" {
+            WidgetConfigSchemaVersion::new(4)
+        } else if matches!(
             desc.id.as_str(),
-            "kytrix.news" | "kytrix.market_indices" | "kytrix.x_feed" | "kytrix.hyperliquid_wallet"
+            "kytrix.news" | "kytrix.market_indices" | "kytrix.x_feed"
         ) {
             WidgetConfigSchemaVersion::new(3)
         } else if matches!(
@@ -358,11 +360,7 @@ fn all_20_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
 #[test]
 fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right_geometry() {
     let i18n = i18n_locales::catalog::embedded();
-    let leading_header_ids = [
-        "kytrix.market_indices",
-        "kytrix.market_heatmap",
-        "kytrix.hyperliquid_wallet",
-    ];
+    let leading_header_ids = ["kytrix.market_indices", "kytrix.market_heatmap"];
     let descriptors = all_descriptors();
     let plain_entries: Vec<(WidgetId, &'static str)> = descriptors
         .iter()

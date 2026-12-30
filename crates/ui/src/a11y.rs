@@ -6,7 +6,9 @@ use ahash::{AHashMap, AHashSet};
 use smallvec::SmallVec;
 
 use crate::{
+    animation::AnimationTimeline,
     interaction::FocusManager,
+    math::fin_f32,
     text::shaper::TextStore,
     tree::{DomTree, FocusPolicy, NodeId, NodeKind, ScrollStore},
 };
@@ -74,6 +76,7 @@ impl A11yProjector {
         texts: &TextStore,
         scroll: &ScrollStore,
         focus: &FocusManager,
+        timeline: &AnimationTimeline,
     ) -> Option<TreeUpdate> {
         if !self.active {
             return None;
@@ -83,18 +86,17 @@ impl A11yProjector {
         let (full_flag, dirty_nodes) = tree.drain_a11y_dirty();
         let need_full = !self.initialized || full_flag;
 
+        let build_ctx = A11yBuildCtx {
+            title: &self.window_title,
+            tree,
+            texts,
+            scroll,
+            timeline,
+        };
         let mut nodes = Vec::new();
         if need_full {
             self.projected.clear();
-            project_new_subtree(
-                &self.window_title,
-                tree,
-                texts,
-                scroll,
-                &mut self.projected,
-                &mut nodes,
-                root,
-            );
+            project_new_subtree(&build_ctx, &mut self.projected, &mut nodes, root);
         } else {
             let mut anchor_set = AHashSet::new();
             let mut anchors = Vec::new();
@@ -133,28 +135,12 @@ impl A11yProjector {
                 }
                 for &c in &new_children {
                     if !self.projected.contains_key(&c) {
-                        project_new_subtree(
-                            &self.window_title,
-                            tree,
-                            texts,
-                            scroll,
-                            &mut self.projected,
-                            &mut nodes,
-                            c,
-                        );
+                        project_new_subtree(&build_ctx, &mut self.projected, &mut nodes, c);
                     }
                 }
                 nodes.push((
                     to_a11y_id(anchor),
-                    build_single_node(
-                        &self.window_title,
-                        tree,
-                        texts,
-                        scroll,
-                        anchor,
-                        anchor == root,
-                        &new_children,
-                    ),
+                    build_single_node(&build_ctx, anchor, anchor == root, &new_children),
                 ));
             }
         }
@@ -244,45 +230,44 @@ fn is_effectively_hidden(tree: &DomTree, node: NodeId) -> bool {
     .any(|n| n != root && is_hidden(tree, n))
 }
 
+struct A11yBuildCtx<'a> {
+    title: &'a str,
+    tree: &'a DomTree,
+    texts: &'a TextStore,
+    scroll: &'a ScrollStore,
+    timeline: &'a AnimationTimeline,
+}
+
 fn project_new_subtree(
-    title: &str,
-    tree: &DomTree,
-    texts: &TextStore,
-    scroll: &ScrollStore,
+    ctx: &A11yBuildCtx<'_>,
     projected: &mut AHashMap<NodeId, Vec<NodeId>>,
     nodes: &mut Vec<(A11yNodeId, A11yNode)>,
     node: NodeId,
 ) {
-    let children = visible_children(tree, node);
+    let children = visible_children(ctx.tree, node);
     projected.insert(node, children.clone());
     for &c in &children {
         if !projected.contains_key(&c) {
-            project_new_subtree(title, tree, texts, scroll, projected, nodes, c);
+            project_new_subtree(ctx, projected, nodes, c);
         }
     }
     nodes.push((
         to_a11y_id(node),
-        build_single_node(
-            title,
-            tree,
-            texts,
-            scroll,
-            node,
-            node == tree.root(),
-            &children,
-        ),
+        build_single_node(ctx, node, node == ctx.tree.root(), &children),
     ));
 }
 
 fn build_single_node(
-    title: &str,
-    tree: &DomTree,
-    texts: &TextStore,
-    scroll: &ScrollStore,
+    ctx: &A11yBuildCtx<'_>,
     node: NodeId,
     is_root: bool,
     visible_kids: &[NodeId],
 ) -> A11yNode {
+    let title = ctx.title;
+    let tree = ctx.tree;
+    let texts = ctx.texts;
+    let scroll = ctx.scroll;
+    let timeline = ctx.timeline;
     let (rare, kind) = (tree.rare(node), tree.kind(node).unwrap_or(NodeKind::Box));
     let role = if is_root {
         Role::Window
@@ -332,8 +317,12 @@ fn build_single_node(
         x1: x0 + f64::from(r.size.width.0.max(0.0)),
         y1: y0 + f64::from(r.size.height.0.max(0.0)),
     });
-    if sx != 0.0 || sy != 0.0 {
-        a11y.set_transform(Affine::translate(A11yVec2::new(-sx, -sy)));
+    let (motion, _, _, _) = timeline.node_paint_motion(node);
+    let tx = f64::from(fin_f32(motion.translate.x, 0.0));
+    let ty = f64::from(fin_f32(motion.translate.y, 0.0));
+    let (dx, dy) = (tx - sx, ty - sy);
+    if dx != 0.0 || dy != 0.0 {
+        a11y.set_transform(Affine::translate(A11yVec2::new(dx, dy)));
     }
     if rare.is_some_and(|r| r.focus_policy != FocusPolicy::None) {
         a11y.add_action(Action::Focus);

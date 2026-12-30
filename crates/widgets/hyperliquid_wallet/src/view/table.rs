@@ -36,11 +36,10 @@ use widget::services::LanguageState;
 use crate::{
     config::{SortDirection, SortSpec, TableKind},
     engine::{ProjectionScratch, SortKey, ascii_contains_ignore_case},
-    flash::{SlotFlashAction, TickFlashTracker},
+    flash::{SlotFlashAction, TickFlashTracker, apply_row_flash_action},
     model::RowKey,
     view::{
         actions::{ActionSink, ViewAction, bump_counter, push_action},
-        overview::apply_row_flash_action,
         shell::single_line_ts,
     },
     viewport::{NARROW_BREAKPOINT_PX, WidthTier},
@@ -128,6 +127,7 @@ pub struct StakingSummaryData {
 struct MainTableBindCtx<'a> {
     prewarm: bool,
     is_narrow: bool,
+    force_layout_sync: bool,
     active_cols: &'a [TableColDef],
     col_visible: &'a [bool; MAX_TABLE_COLS],
     col_widths: &'a [f32; MAX_TABLE_COLS],
@@ -341,6 +341,7 @@ impl RowSlot for MainTableRowSlot {
             SmolStr::new_static(" "),
             cell_ts.clone(),
             LayoutStyle::default()
+                .width(px(0.0))
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
                 .min_width(px(0.0))
@@ -390,9 +391,10 @@ impl RowSlot for MainTableRowSlot {
             narrow_row,
             LayoutStyle::default()
                 .column()
+                .width(px(0.0))
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
-                .min_width(px(0.0))
+                .min_size(px(0.0), px(0.0))
                 .gap(px(0.0), px(2.0)),
             VisualStyle::default(),
         );
@@ -401,9 +403,11 @@ impl RowSlot for MainTableRowSlot {
             n_left,
             LayoutStyle::default()
                 .row()
+                .width_percent(1.0)
+                .height(px(16.0))
+                .min_size(px(0.0), px(0.0))
                 .align_center()
-                .gap(sp.xs, px(0.0))
-                .min_width(px(0.0)),
+                .gap(sp.xs, px(0.0)),
             VisualStyle::default(),
         );
         ctx.window.set_pointer_transparent(n_left_top, true);
@@ -418,7 +422,12 @@ impl RowSlot for MainTableRowSlot {
             n_left_top,
             SmolStr::new_static(" "),
             np_ts.clone(),
-            LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+            LayoutStyle::default()
+                .width(px(0.0))
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .min_width(px(0.0))
+                .height(px(16.0)),
         );
         ctx.window.set_pointer_transparent(np_n, true);
         let ns_ts = single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start);
@@ -426,7 +435,7 @@ impl RowSlot for MainTableRowSlot {
             n_left,
             SmolStr::new_static(" "),
             ns_ts.clone(),
-            LayoutStyle::default().width_percent(1.0),
+            LayoutStyle::default().width_percent(1.0).height(px(14.0)),
         );
         ctx.window.set_pointer_transparent(ns_n, true);
 
@@ -435,6 +444,8 @@ impl RowSlot for MainTableRowSlot {
             LayoutStyle::default()
                 .column()
                 .width(px(116.0))
+                .height(px(32.0))
+                .min_size(px(0.0), px(0.0))
                 .flex_shrink(0.0)
                 .gap(px(0.0), px(2.0)),
             VisualStyle::default(),
@@ -450,7 +461,7 @@ impl RowSlot for MainTableRowSlot {
             n_right,
             SmolStr::new_static(" "),
             nrt_ts.clone(),
-            LayoutStyle::default().width(px(116.0)),
+            LayoutStyle::default().width(px(116.0)).height(px(16.0)),
         );
         ctx.window.set_pointer_transparent(nrt_n, true);
         let nrb_ts = single_line_ts(
@@ -463,7 +474,7 @@ impl RowSlot for MainTableRowSlot {
             n_right,
             SmolStr::new_static(" "),
             nrb_ts.clone(),
-            LayoutStyle::default().width(px(116.0)),
+            LayoutStyle::default().width(px(116.0)).height(px(14.0)),
         );
         ctx.window.set_pointer_transparent(nrb_n, true);
 
@@ -539,7 +550,8 @@ impl RowSlot for MainTableRowSlot {
             user.vis_col_count,
             meta.visible_cols,
         );
-        if meta.cols_window_changed
+        if user.force_layout_sync
+            || (!is_narrow && meta.cols_window_changed)
             || self.last_narrow != is_narrow
             || self.last_kind_has_badge != Some(user.kind_has_badge)
             || (!is_narrow && self.last_col_vis != window_vis)
@@ -560,11 +572,9 @@ impl RowSlot for MainTableRowSlot {
             if let Some(bt) = &row.badge_text {
                 if !self.last_narrow_badge_vis {
                     self.last_narrow_badge_vis = true;
-                    ctx.window.set_motion_scalar(
-                        self.narrow_badge_root,
-                        PropertyKind::Opacity,
-                        1.0,
-                    );
+                    let _ = ctx
+                        .window
+                        .set_node_opacity_paint_only(self.narrow_badge_root, 1.0);
                 }
                 sync_pill_badge(
                     ctx.window,
@@ -577,8 +587,9 @@ impl RowSlot for MainTableRowSlot {
                 );
             } else if self.last_narrow_badge_vis {
                 self.last_narrow_badge_vis = false;
-                ctx.window
-                    .set_motion_scalar(self.narrow_badge_root, PropertyKind::Opacity, 0.0);
+                let _ = ctx
+                    .window
+                    .set_node_opacity_paint_only(self.narrow_badge_root, 0.0);
             }
             self.narrow_primary.set_text_and_color(
                 ctx.window,
@@ -605,11 +616,9 @@ impl RowSlot for MainTableRowSlot {
                 if let Some(bt) = &row.badge_text {
                     if !self.last_wide_badge_vis {
                         self.last_wide_badge_vis = true;
-                        ctx.window.set_motion_scalar(
-                            self.wide_badge_root,
-                            PropertyKind::Opacity,
-                            1.0,
-                        );
+                        let _ = ctx
+                            .window
+                            .set_node_opacity_paint_only(self.wide_badge_root, 1.0);
                     }
                     sync_pill_badge(
                         ctx.window,
@@ -622,8 +631,9 @@ impl RowSlot for MainTableRowSlot {
                     );
                 } else if self.last_wide_badge_vis {
                     self.last_wide_badge_vis = false;
-                    ctx.window
-                        .set_motion_scalar(self.wide_badge_root, PropertyKind::Opacity, 0.0);
+                    let _ = ctx
+                        .window
+                        .set_node_opacity_paint_only(self.wide_badge_root, 0.0);
                 }
             }
             for col_idx in 0..MAX_TABLE_COLS {
@@ -726,8 +736,11 @@ pub struct TableView {
     vis_col_count: usize,
     viewport_w: f32,
     viewport_h: f32,
+    viewport_w_override: Option<f32>,
     last_header_narrow: Option<bool>,
     last_layout_sig: u64,
+    last_wide_cols_sig: u64,
+    slots_layout_dirty: bool,
     prev_flash_keys: Vec<Option<RowKey>>,
     vis_flash_keys: Vec<Option<RowKey>>,
     flash_actions: Vec<SlotFlashAction>,
@@ -804,7 +817,7 @@ impl TableView {
                     compact_below: Some(NARROW_BREAKPOINT_PX),
                     compact_row_height: Some(NARROW_CARD_H_PX),
                 })
-                .overscan(2)
+                .overscan(1)
                 .hover_overlay(HoverOverlay::SingleRow)
                 .padding_x(sp.sm.0)
                 .col_gap(sp.xs.0)
@@ -1043,12 +1056,23 @@ impl TableView {
             vis_col_count: 0,
             viewport_w: 640.0,
             viewport_h: 360.0,
+            viewport_w_override: None,
             last_header_narrow: None,
             last_layout_sig: 0,
+            last_wide_cols_sig: 0,
+            slots_layout_dirty: false,
             prev_flash_keys: Vec::with_capacity(32),
             vis_flash_keys: Vec::with_capacity(32),
             flash_actions: Vec::with_capacity(32),
         }
+    }
+
+    pub const fn root(&self) -> NodeId {
+        self.table.root()
+    }
+
+    pub const fn list_root(&self) -> NodeId {
+        self.table.list_root()
     }
 
     pub fn scroll_y(&self) -> f32 {
@@ -1083,16 +1107,43 @@ impl TableView {
         (&self.active_cols, rows)
     }
 
-    pub fn set_viewport(&mut self, width: f32, height: f32) {
+    pub fn set_viewport(&mut self, width: f32, height: f32) -> (bool, bool) {
+        let mut w_changed = false;
+        let mut h_changed = false;
         if width.is_finite() && width > 1.0 {
             if (self.viewport_w - width).abs() > 0.5 {
                 self.last_layout_sig = 0;
+                w_changed = true;
             }
             self.viewport_w = width;
         }
         if height.is_finite() && height > 1.0 {
+            if (self.viewport_h - height).abs() > 0.5 {
+                h_changed = true;
+            }
             self.viewport_h = height;
         }
+        (w_changed, h_changed)
+    }
+
+    pub fn set_viewport_hint(&mut self, table_size: Option<(f32, f32)>, is_narrow: bool) {
+        let clean =
+            table_size.filter(|(w, h)| w.is_finite() && *w > 1.0 && h.is_finite() && *h > 1.0);
+        self.viewport_w_override = clean.map(|(w, _)| w);
+        let list_h = clean.map(|(_, h)| {
+            let hdr_h = if is_narrow { 0.0 } else { HEADER_H_PX + 1.0 };
+            (h - hdr_h).max(1.0)
+        });
+        if let Some((w, _)) = clean {
+            if (self.viewport_w - w).abs() > 0.5 {
+                self.viewport_w = w;
+                self.last_layout_sig = 0;
+            }
+            if let Some(lh) = list_h {
+                self.viewport_h = lh;
+            }
+        }
+        self.table.set_viewport_hint(clean, list_h);
     }
 
     pub fn set_scroll_y(&mut self, window: &mut Window, y: f32) {
@@ -1259,18 +1310,28 @@ impl TableView {
         ctx: &mut UiContext<'_>,
         width_tier: WidthTier,
         lang: &LanguageState,
+        sync_slots: bool,
     ) {
         let theme_arc = Arc::clone(&ctx.theme);
         let theme: &Theme = &theme_arc;
-        let vp_rect = ctx.window.node_screen_rect(self.table.list_root());
-        let vp_w = if vp_rect.size.width.0 > 1.0 {
-            vp_rect.size.width.0
+        let vp_w = if let Some(hint_w) = self.viewport_w_override {
+            hint_w
         } else {
-            self.viewport_w.max(200.0)
+            let vp_rect = ctx.window.node_screen_rect(self.table.list_root());
+            if vp_rect.size.width.0 > 1.0 {
+                vp_rect.size.width.0
+            } else {
+                self.viewport_w.max(200.0)
+            }
         };
         let mut slot_count = 0usize;
         self.table.for_each_slot_mut(|_| slot_count += 1);
-        let mut sig = ((vp_w.round() as u64) & 0xFFFF)
+        let sig_w = if width_tier == WidthTier::Narrow {
+            0u64
+        } else {
+            (vp_w.round() as u64) & 0xFFFF
+        };
+        let mut sig = sig_w
             ^ ((width_tier as u64) << 16)
             ^ (self.active_kind.map_or(0xFFu64, |k| k as u64) << 20)
             ^ ((self.active_cols.len() as u64) << 28)
@@ -1394,25 +1455,43 @@ impl TableView {
             self.table.set_scroll_x(ctx.window, 0.0);
         }
 
-        self.table.set_columns(ctx, col_specs, 0);
-        let sort_state = self.active_sort.and_then(|s| {
-            let idx = s.column as usize;
-            if !is_narrow && idx < MAX_TABLE_COLS && self.col_visible[idx] {
-                Some(TableSortState {
-                    column_id: COL_IDS[idx],
-                    direction: match s.direction {
-                        SortDirection::Asc => TableSortDirection::Asc,
-                        SortDirection::Desc => TableSortDirection::Desc,
-                    },
-                })
-            } else {
-                None
+        if !is_narrow {
+            if self.last_wide_cols_sig != sig {
+                self.last_wide_cols_sig = sig;
+                self.table.set_columns(ctx, col_specs, 0);
             }
-        });
-        self.table.set_sort(ctx, sort_state);
+            let sort_state = self.active_sort.and_then(|s| {
+                let idx = s.column as usize;
+                if idx < MAX_TABLE_COLS && self.col_visible[idx] {
+                    Some(TableSortState {
+                        column_id: COL_IDS[idx],
+                        direction: match s.direction {
+                            SortDirection::Asc => TableSortDirection::Asc,
+                            SortDirection::Desc => TableSortDirection::Desc,
+                        },
+                    })
+                } else {
+                    None
+                }
+            });
+            self.table.set_sort(ctx, sort_state);
+        }
 
+        if !sync_slots {
+            self.slots_layout_dirty = true;
+            return;
+        }
+        self.slots_layout_dirty = false;
         let kind_has_badge = table_kind_has_badge(self.active_kind);
-        let vis_cols = self.table.visible_cols();
+        let vis_cols = if self.viewport_w_override.is_some() && !is_narrow {
+            VisibleCols {
+                start: 0,
+                count: self.vis_col_count,
+                sub_x: 0.0,
+            }
+        } else {
+            self.table.visible_cols()
+        };
         let window_vis = resolve_window_col_mask(
             &self.col_visible,
             &self.vis_col_map,
@@ -1421,7 +1500,7 @@ impl TableView {
         );
         let active_cols = &self.active_cols;
         let col_widths = &self.col_widths;
-        self.table.for_each_slot_mut(|slot| {
+        self.table.for_each_visible_slot_mut(|_, slot| {
             slot.sync_mode_and_wide_columns(
                 ctx.window,
                 theme,
@@ -1483,6 +1562,7 @@ impl TableView {
                 let mut prewarm_ctx = MainTableBindCtx {
                     prewarm: true,
                     is_narrow,
+                    force_layout_sync: false,
                     active_cols: &self.active_cols,
                     col_visible: &self.col_visible,
                     col_widths: &self.col_widths,
@@ -1522,6 +1602,7 @@ impl TableView {
             let mut bind_ctx = MainTableBindCtx {
                 prewarm: false,
                 is_narrow,
+                force_layout_sync: false,
                 active_cols: &self.active_cols,
                 col_visible: &self.col_visible,
                 col_widths: &self.col_widths,
@@ -1548,9 +1629,11 @@ impl TableView {
         });
         let prev_slot_count = self.prev_flash_keys.len();
 
+        let force_layout_sync = std::mem::take(&mut self.slots_layout_dirty);
         let mut bind_ctx = MainTableBindCtx {
             prewarm: false,
             is_narrow,
+            force_layout_sync,
             active_cols: &self.active_cols,
             col_visible: &self.col_visible,
             col_widths: &self.col_widths,
@@ -1701,6 +1784,7 @@ impl TableView {
         lang: &LanguageState,
     ) {
         self.last_layout_sig = 0;
+        self.last_wide_cols_sig = 0;
         let p = theme.palette;
         let tr = lang.translate();
         self.staking_staked_lbl.set_text_content(
@@ -1769,6 +1853,7 @@ const fn table_kind_has_badge(kind: Option<TableKind>) -> bool {
                 | TableKind::OpenOrders
                 | TableKind::Twap
                 | TableKind::HistoricalOrders
+                | TableKind::LiveFeed
                 | TableKind::Fills
         )
     )
@@ -1859,15 +1944,13 @@ fn mount_pill_badge(
             .height(px(16.0))
             .align_center()
             .justify_center()
-            .flex_shrink(0.0)
-            .overflow_hidden(),
+            .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(bg)
-            .with_radius(theme.radius.base),
+            .with_radius(theme.radius.base)
+            .with_opacity(0.0),
     );
     ctx.window.set_pointer_transparent(root, true);
-    ctx.window
-        .set_motion_scalar(root, PropertyKind::Opacity, 0.0);
     let ts = single_line_ts(theme, TextRole::CompactLabel, fg, TextAlign::Center);
     let tn = ctx.mount_text_styled(
         root,

@@ -14,8 +14,8 @@ use ui::runtime::types::Dispatcher;
 use crate::address_book::{
     ADDRESS_BOOK_SCHEMA_VERSION, AddressBookDocument, AddressBookError, BundleDraft, BundleEdit,
     BundleId, COLOR_SLOT_COUNT, HyperliquidAddressBookStore, MAX_ALIAS_CHARS, MAX_BUNDLES,
-    MAX_REALTIME_WS_SLOTS, MAX_WALLETS, WalletDraft, WalletEdit, WalletEntry, WalletStreamMode,
-    parse_single_evm_address, parse_tags_csv,
+    MAX_REALTIME_WS_SLOTS, MAX_WALLETS, ReorderPlacement, WalletDraft, WalletEdit, WalletEntry,
+    WalletStreamMode, parse_single_evm_address, parse_tags_csv,
 };
 
 fn addr(n: u8) -> EvmAddress {
@@ -64,7 +64,7 @@ fn auto_assigns_ws_for_first_8_then_rest_and_decouples_pin() {
         assert!(!w1.pinned);
         assert_eq!(w1.stream_mode, WalletStreamMode::RealtimeWs);
 
-        let sorted = snap1.document.sorted_wallets_for_sidebar();
+        let sorted = snap1.document.ordered_wallets();
         assert_eq!(sorted[0].address, addr(10));
     }
 }
@@ -656,4 +656,167 @@ fn parse_single_evm_address_strict_validation() {
             "expected InvalidAddress for {raw:?}"
         );
     }
+}
+
+#[test]
+fn membership_gen_separates_metadata_and_order_from_membership_and_reorders_within_band() {
+    let store = HyperliquidAddressBookStore::in_memory_empty();
+    assert_eq!(store.generation(), 1);
+    assert_eq!(store.membership_gen(), 1);
+
+    for i in 1..=4u8 {
+        store.add_wallet(WalletDraft::new(addr(i))).expect("add");
+    }
+    let m_after_adds = store.membership_gen();
+    let g_after_adds = store.generation();
+    assert_eq!(m_after_adds, 5);
+    assert_eq!(g_after_adds, 5);
+
+    assert!(store.set_pinned(addr(1), true).expect("pin w1"));
+    assert!(store.set_pinned(addr(2), true).expect("pin w2"));
+    assert_eq!(store.membership_gen(), m_after_adds);
+    assert_eq!(store.generation(), g_after_adds + 2);
+
+    let g_before_edit = store.generation();
+    store
+        .update_wallet(
+            addr(1),
+            WalletEdit {
+                alias: SmolStr::new_static("Desk One"),
+                note: SmolStr::new_static("note"),
+                tags: vec![SmolStr::new_static("whale")],
+                color_slot: 3,
+                alerts_enabled: false,
+            },
+        )
+        .expect("edit wallet");
+    assert_eq!(store.generation(), g_before_edit + 1);
+    assert_eq!(store.membership_gen(), m_after_adds);
+
+    let g_before_reorder = store.generation();
+    assert!(
+        store
+            .reorder_wallet_within_band(addr(2), addr(1), ReorderPlacement::Before)
+            .expect("reorder pinned")
+    );
+    assert_eq!(store.generation(), g_before_reorder + 1);
+    assert_eq!(store.membership_gen(), m_after_adds);
+    assert_eq!(
+        store.load().document.wallets[0].address,
+        addr(2),
+        "w2 moved before w1"
+    );
+
+    assert!(
+        !store
+            .reorder_wallet_within_band(addr(2), addr(1), ReorderPlacement::Before)
+            .expect("noop already before")
+    );
+    assert!(
+        !store
+            .reorder_wallet_within_band(addr(1), addr(3), ReorderPlacement::After)
+            .expect("cross-band rejected")
+    );
+    assert!(
+        store
+            .reorder_wallet_within_band(addr(3), addr(4), ReorderPlacement::After)
+            .expect("reorder unpinned")
+    );
+    assert_eq!(store.membership_gen(), m_after_adds);
+    assert!(matches!(
+        store.reorder_wallet_within_band(addr(99), addr(1), ReorderPlacement::Before),
+        Err(AddressBookError::WalletNotFound(_))
+    ));
+
+    let b1 = store
+        .create_bundle(BundleDraft {
+            name: SmolStr::new_static("Alpha"),
+            color_slot: 1,
+            members: vec![addr(1)],
+            include_sub_accounts: false,
+        })
+        .expect("b1");
+    let b2 = store
+        .create_bundle(BundleDraft {
+            name: SmolStr::new_static("Beta"),
+            color_slot: 2,
+            members: vec![addr(2)],
+            include_sub_accounts: false,
+        })
+        .expect("b2");
+    let m_after_bundles = store.membership_gen();
+    assert_eq!(m_after_bundles, m_after_adds + 2);
+
+    store
+        .update_bundle(
+            &b1.id,
+            BundleEdit {
+                name: SmolStr::new_static("Alpha Renamed"),
+                color_slot: 4,
+                members: vec![addr(1)],
+                include_sub_accounts: false,
+            },
+        )
+        .expect("rename only");
+    assert_eq!(store.membership_gen(), m_after_bundles);
+
+    store
+        .update_bundle(
+            &b1.id,
+            BundleEdit {
+                name: SmolStr::new_static("Alpha Renamed"),
+                color_slot: 4,
+                members: vec![addr(1), addr(3)],
+                include_sub_accounts: false,
+            },
+        )
+        .expect("member change");
+    assert_eq!(store.membership_gen(), m_after_bundles + 1);
+
+    let m_before_sub_toggle = store.membership_gen();
+    store
+        .update_bundle(
+            &b1.id,
+            BundleEdit {
+                name: SmolStr::new_static("Alpha Renamed"),
+                color_slot: 4,
+                members: vec![addr(1), addr(3)],
+                include_sub_accounts: true,
+            },
+        )
+        .expect("include_sub_accounts change");
+    assert_eq!(store.membership_gen(), m_before_sub_toggle + 1);
+
+    let m_before_breorder = store.membership_gen();
+    assert!(
+        store
+            .reorder_bundle_within_band(&b2.id, &b1.id, ReorderPlacement::Before)
+            .expect("reorder bundle")
+    );
+    assert_eq!(store.membership_gen(), m_before_breorder);
+    assert_eq!(store.load().document.bundles[0].id, b2.id);
+
+    assert!(store.set_bundle_pinned(&b1.id, true).expect("pin b1"));
+    assert!(
+        !store
+            .reorder_bundle_within_band(&b1.id, &b2.id, ReorderPlacement::Before)
+            .expect("cross-band bundle rejected")
+    );
+    assert_eq!(store.membership_gen(), m_before_breorder);
+
+    let m_before_mode = store.membership_gen();
+    assert!(
+        store
+            .set_stream_mode(addr(1), WalletStreamMode::RestPoll)
+            .expect("downgrade")
+    );
+    assert_eq!(store.membership_gen(), m_before_mode + 1);
+    let snap = store.swap_ws_slot(addr(1), addr(2)).expect("swap");
+    assert_eq!(snap.membership_gen, m_before_mode + 2);
+    assert_eq!(store.membership_gen(), m_before_mode + 2);
+
+    store.delete_bundle(&b2.id).expect("delete b2");
+    assert_eq!(store.membership_gen(), m_before_mode + 3);
+    store.remove_wallet(addr(4)).expect("remove w4");
+    assert_eq!(store.membership_gen(), m_before_mode + 4);
 }

@@ -3,7 +3,7 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 use crate::{
     context::{UiContext, WindowBackdropRoot},
     controls::{
-        feedback::{ProgressBar, RatioBar},
+        feedback::{Badge, BadgeTone, ProgressBar, RatioBar},
         icon::IconName,
         input::SearchInput,
         scroll_area::ScrollArea,
@@ -740,4 +740,64 @@ fn select_dynamic_trigger_icon_and_fill_width_zero_churn_invariants() {
         assert!(out.did_paint);
         assert_eq!(app.window(wid).expect("w").live_node_count(), base_nodes);
     }
+}
+
+#[test]
+fn badge_fixed_width_paint_only_and_tooltip_guard() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::International,
+        reduce_motion: true,
+    });
+    let wid = app
+        .create_window(
+            "badge-fixed-width",
+            LogicalSize::new(px(400.0), px(200.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+
+    let (mut fixed_badge, mut dot_badge) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = WindowBackdropRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .row()
+                .width(px(300.0))
+                .gap(px(8.0), px(0.0)),
+        );
+        let fixed_badge = Badge::new("WS")
+            .tone(BadgeTone::Success)
+            .fixed_width(px(40.0))
+            .height(px(16.0))
+            .mount(&mut ctx, root);
+        ctx.window
+            .set_tooltip(fixed_badge.root(), Some("Custom stream details".into()));
+        let dot_badge = Badge::new("Live")
+            .tone(BadgeTone::Info)
+            .live_dot(true)
+            .fixed_width(px(64.0))
+            .mount(&mut ctx, root);
+        (fixed_badge, dot_badge)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        fixed_badge.set_content(w, "REST", BadgeTone::Warning, &theme);
+        assert_eq!(w.tooltip(fixed_badge.root()), Some("Custom stream details"));
+    }
+    let out1 = app.step_window(wid, 16.0).expect("color and text change");
+    assert!(!out1.did_layout);
+    assert!(out1.did_paint);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        fixed_badge.set_content(w, "SYNC", BadgeTone::Warning, &theme);
+        dot_badge.set_content(w, "Degraded", BadgeTone::Danger, &theme);
+    }
+    let out2 = app.step_window(wid, 16.0).expect("same color text change");
+    assert!(!out2.did_layout);
+    assert!(out2.did_paint);
 }

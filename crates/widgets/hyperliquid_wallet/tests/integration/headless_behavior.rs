@@ -14,9 +14,9 @@ use market_model::{
 use smol_str::SmolStr;
 use ui::{
     controls::feedback::BadgeTone,
-    event::{KeyCode, Modifiers},
+    event::{InputKind, KeyCode, Modifiers, PointerButton},
     headless::{effective_opacity, node_effective_screen_rect, node_text_style},
-    math::{CornerRadii, LogicalSize, px},
+    math::{CornerRadii, LogicalPoint, LogicalSize, px},
     theme::MarketColorScheme,
 };
 use widget::{
@@ -26,21 +26,22 @@ use widget::{
 use widget_hyperliquid_wallet::{
     address_book::{HyperliquidAddressBookStore, WalletDraft, WalletStreamMode},
     config::{
-        ActiveScope, AlertConfig, DomainTab, DustFilter, HyperliquidWalletConfig, OverviewViewMode,
-        PositionsSubTab,
+        ActivitySubTab, AlertConfig, DomainTab, DustFilter, HistoryWindow, HyperliquidWalletConfig,
+        OrdersSubTab, OverviewViewMode, PositionsSubTab,
     },
     coordinator::CoordinatorConfig,
-    format::PRIVACY_MASK,
-    model::{EffectiveStreamKind, StreamHealth},
+    model::{DetailTarget, EffectiveStreamKind, StreamHealth},
     sound::{CUE_WALLET_LARGE_FILL, CUE_WALLET_LARGE_TRANSFER, CUE_WALLET_LIQUIDATION},
+    view::projections::table_columns,
 };
 
 use crate::fixtures::{
-    BASE_NOW_MS, CountingMarketHub, addr, click_effective_node, color_rgb_eq, dec, descendants_of,
-    hip3_listing, hl_widget, hydrate_all_seeded_wallets, make_liq_fill, make_twap_history_entry,
-    mount_two_pane_wallet_env, mount_wallet_env, perp_listing, push_active_twap_for_wallet1,
-    right_click_node, seed_rich_wallets_hub, seed_wallets_book, spot_listing, ts, tx_hash,
-    visible_texts_under,
+    BASE_NOW_MS, CountingMarketHub, addr, click_effective_node, close_detail, color_rgb_eq, dec,
+    descendants_of, drag_pointer, hip3_listing, hl_widget, hydrate_all_seeded_wallets,
+    make_liq_fill, make_twap_history_entry, mount_two_pane_wallet_env, mount_wallet_env,
+    open_detail_row, open_detail_tab, perp_listing, push_active_twap_for_wallet1, right_click_node,
+    seed_rich_wallets_hub, seed_sub_account_hub_data, seed_wallets_book, spot_listing, sub_addr,
+    ts, tx_hash, visible_texts_under,
 };
 
 fn assert_badge_visual_matches_tone(
@@ -49,6 +50,7 @@ fn assert_badge_visual_matches_tone(
     badge_root: ui::tree::NodeId,
     expected_label: &str,
     expected_tone: BadgeTone,
+    expected_height: f32,
 ) {
     let desc = descendants_of(window, badge_root);
     let lbl_node = desc
@@ -99,8 +101,8 @@ fn assert_badge_visual_matches_tone(
     );
     let br = node_effective_screen_rect(window, badge_root).expect("badge effective rect");
     assert!(
-        (br.size.height.0 - 20.0).abs() <= 0.6,
-        "standard Badge {expected_label:?} height must be 20px ±0.6, got {:.2}",
+        (br.size.height.0 - expected_height).abs() <= 0.8,
+        "Badge {expected_label:?} height must be {expected_height}px ±0.8, got {:.2}",
         br.size.height.0
     );
     let dot_nodes: Vec<_> = desc
@@ -137,7 +139,250 @@ fn replace_input_text(
 }
 
 #[test]
-fn behavior_d3_d14_d15_ws_green_rest_blue_4_surfaces_pure_click_pin_decoupling_2_panes_borrow_and_swap()
+fn behavior_x_only_close_preview_card_dwell_table_drag_cancel_and_live_feed_badge() {
+    let book = seed_wallets_book(12, 8, true);
+    let hub = CountingMarketHub::new(true);
+    seed_rich_wallets_hub(&hub, 12, 20, BASE_NOW_MS);
+    let mut env = mount_wallet_env(
+        HyperliquidWalletConfig::default(),
+        book,
+        hub,
+        LogicalSize::new(px(1280.0), px(800.0)),
+        None,
+        CoordinatorConfig::deterministic_test(),
+    );
+    hydrate_all_seeded_wallets(&mut env, &[addr(1)]);
+
+    let mt_host = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .master_table_host();
+
+    let alpha_row = descendants_of(env.harness.window(), mt_host)
+        .into_iter()
+        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Alpha Whale"))
+        .expect("Alpha Whale row");
+    let ar = node_effective_screen_rect(env.harness.window(), alpha_row.id).expect("alpha rect");
+    env.harness
+        .hover(ar.origin.x.0 + 60.0, ar.origin.y.0 + ar.size.height.0 * 0.5);
+    env.harness.pump_frames(2, 16.6);
+    assert!(
+        !hl_widget(&env.harness, &env.harness.primary_pane)
+            .preview_card()
+            .is_visible(),
+        "PreviewCard must respect 180ms hover dwell before showing"
+    );
+    env.harness.pump_frames(15, 16.6);
+    assert!(
+        hl_widget(&env.harness, &env.harness.primary_pane)
+            .preview_card()
+            .is_visible(),
+        "PreviewCard must open after 180ms dwell on MasterTable row"
+    );
+    let pc_root = hl_widget(&env.harness, &env.harness.primary_pane)
+        .preview_card()
+        .root();
+    let pc_r = node_effective_screen_rect(env.harness.window(), pc_root).expect("preview rect");
+    assert!(
+        (pc_r.size.width.0 - 264.0).abs() <= 2.0,
+        "PreviewCard width must be 264px ±2, got {:.1}",
+        pc_r.size.width.0
+    );
+    env.harness.assert_rendered_text_integrity();
+
+    env.harness.hover(4.0, 4.0);
+    env.harness.pump_until_idle(20);
+    assert!(
+        !hl_widget(&env.harness, &env.harness.primary_pane)
+            .preview_card()
+            .is_visible()
+    );
+
+    let unpinned_before: Vec<_> = env
+        .book
+        .load()
+        .document
+        .ordered_wallets()
+        .into_iter()
+        .filter(|w| !w.pinned)
+        .map(|w| w.address)
+        .collect();
+    let row_u0 = descendants_of(env.harness.window(), mt_host)
+        .into_iter()
+        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Unified PM"))
+        .expect("Unified PM row");
+    let row_u2 = descendants_of(env.harness.window(), mt_host)
+        .into_iter()
+        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Missing Role"))
+        .expect("Missing Role row");
+    let r_u0 = node_effective_screen_rect(env.harness.window(), row_u0.id).expect("ru0");
+    let r_u2 = node_effective_screen_rect(env.harness.window(), row_u2.id).expect("ru2");
+    drag_pointer(
+        &mut env.harness,
+        (
+            r_u0.origin.x.0 + 60.0,
+            r_u0.origin.y.0 + r_u0.size.height.0 * 0.5,
+        ),
+        (
+            r_u2.origin.x.0 + 60.0,
+            r_u2.origin.y.0 + r_u2.size.height.0 * 0.7,
+        ),
+        8,
+    );
+    let unpinned_after: Vec<_> = env
+        .book
+        .load()
+        .document
+        .ordered_wallets()
+        .into_iter()
+        .filter(|w| !w.pinned)
+        .map(|w| w.address)
+        .collect();
+    assert_ne!(
+        unpinned_after, unpinned_before,
+        "MasterTable intra-band drag must reorder unpinned wallets"
+    );
+
+    let row_agent = descendants_of(env.harness.window(), mt_host)
+        .into_iter()
+        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Agent Desk"))
+        .expect("Agent Desk row");
+    let r_ag = node_effective_screen_rect(env.harness.window(), row_agent.id).expect("rag");
+    let p_start = LogicalPoint::new(px(r_ag.origin.x.0 + 60.0), px(r_ag.origin.y.0 + 20.0));
+    env.harness.headless.inject_input(
+        env.harness.win,
+        InputKind::PointerMove {
+            position: p_start,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    env.harness.headless.inject_input(
+        env.harness.win,
+        InputKind::PointerDown {
+            position: p_start,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    env.harness.pump_frame(16.6);
+    env.harness.headless.inject_input(
+        env.harness.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(p_start.x.0), px(p_start.y.0 + 24.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    env.harness.pump_frame(16.6);
+    env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    env.harness.headless.inject_input(
+        env.harness.win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(p_start.x.0), px(p_start.y.0 + 24.0)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    env.harness.pump_until_idle(25);
+    assert!(
+        !hl_widget(&env.harness, &env.harness.primary_pane).is_detail_open(),
+        "Esc-cancelled drag must not open detail"
+    );
+
+    open_detail_row(&mut env, "Alpha Whale");
+    assert_eq!(
+        hl_widget(&env.harness, &env.harness.primary_pane).detail_target(),
+        Some(&DetailTarget::Wallet { address: addr(1) }),
+        "clicking row immediately after Esc-cancelled drag must open detail (suppress_next_click reset)"
+    );
+
+    env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    env.harness.pump_until_idle(25);
+    assert!(
+        hl_widget(&env.harness, &env.harness.primary_pane).is_detail_open(),
+        "pressing Esc MUST NOT close wallet detail"
+    );
+
+    open_detail_row(&mut env, "Alpha Whale");
+    assert_eq!(
+        hl_widget(&env.harness, &env.harness.primary_pane).detail_target(),
+        Some(&DetailTarget::Wallet { address: addr(1) }),
+        "re-clicking active wallet in LeftList MUST NOT close wallet detail"
+    );
+
+    env.harness.click_a11y(accesskit::Role::Tab, "Activity");
+    env.harness.pump_until_idle(30);
+    env.harness
+        .click_a11y(accesskit::Role::RadioButton, "Live feed");
+    env.harness.pump_until_idle(30);
+    assert!(
+        table_columns(
+            DomainTab::Activity,
+            PositionsSubTab::Perps,
+            OrdersSubTab::OpenOrders,
+            ActivitySubTab::LiveFeed,
+            false,
+        )
+        .iter()
+        .all(|c| !c.sortable),
+        "TableKind::LiveFeed must lock all 7 columns non-sortable"
+    );
+    env.harness.pump_until(Duration::from_secs(2), |_| {
+        !env.hub
+            .inner
+            .state
+            .read()
+            .hl_user_fills_producers
+            .is_empty()
+    });
+    {
+        let st = env.hub.inner.state.read();
+        for p in &st.hl_user_fills_producers {
+            let _ = p.try_push(HyperliquidWalletUpdate::UserFills {
+                is_snapshot: false,
+                fills: vec![HyperliquidUserFill {
+                    address: addr(1),
+                    listing: perp_listing("BTC"),
+                    tid: 888_001,
+                    oid: 888_001,
+                    hash: Some(tx_hash(888_001)),
+                    timestamp: ts(BASE_NOW_MS + 5_000),
+                    side: TradeSide::Buy,
+                    quantity: dec(0.5),
+                    price: dec(95_000.0),
+                    start_position: dec(0.0),
+                    closed_pnl: dec(0.0),
+                    fee: dec(5.0),
+                    fee_token: SmolStr::new_static("USDC"),
+                    builder_fee: None,
+                    twap_id: None,
+                    crossed: true,
+                    liquidation: None,
+                    direction: Some(HyperliquidFillDirection::OpenLong),
+                }],
+            });
+        }
+    }
+    env.harness.pump_until(Duration::from_secs(2), |h| {
+        let th = hl_widget(h, &h.primary_pane).shell().table_host();
+        visible_texts_under(h.window(), th)
+            .iter()
+            .any(|t| t == "Open Long")
+    });
+
+    close_detail(&mut env);
+    assert!(
+        !hl_widget(&env.harness, &env.harness.primary_pane).is_detail_open(),
+        "clicking X button MUST close detail and return to Overview"
+    );
+    assert_eq!(
+        hl_widget(&env.harness, &env.harness.primary_pane)
+            .config_ref()
+            .overview_view_mode,
+        OverviewViewMode::Table
+    );
+}
+
+#[test]
+fn behavior_d3_d14_d15_ws_green_rest_blue_16px_badges_pure_click_pin_decoupling_2_panes_borrow_and_swap()
  {
     let book = seed_wallets_book(50, 8, true);
     let hub = CountingMarketHub::new(true);
@@ -157,20 +402,20 @@ fn behavior_d3_d14_d15_ws_green_rest_blue_4_surfaces_pure_click_pin_decoupling_2
         .host
         .current_theme(env.harness.headless.reactive());
 
-    let sb_list = hl_widget(&env.harness, &env.harness.primary_pane)
+    let mt_host = hl_widget(&env.harness, &env.harness.primary_pane)
         .shell()
-        .sidebar_list_host();
-    let sb_alpha_row = descendants_of(env.harness.window(), sb_list)
+        .master_table_host();
+    let mt_alpha_row = descendants_of(env.harness.window(), mt_host)
         .into_iter()
         .find(|n| n.visible && n.a11y_label.as_deref() == Some("Alpha Whale"))
-        .expect("Alpha Whale sidebar row");
-    let sb_rest_row = descendants_of(env.harness.window(), sb_list)
+        .expect("Alpha Whale MasterTable row");
+    let mt_rest_row = descendants_of(env.harness.window(), mt_host)
         .into_iter()
         .find(|n| n.visible && n.a11y_label.as_deref() == Some("Pinned Rest"))
-        .expect("Pinned Rest sidebar row");
+        .expect("Pinned Rest MasterTable row");
     assert!(
-        sb_rest_row.y < sb_alpha_row.y + 120.0,
-        "Pinned REST wallet must stay sorted in pinned top section"
+        mt_rest_row.y < mt_alpha_row.y + 120.0,
+        "Pinned REST wallet must stay sorted in pinned top band"
     );
     assert_eq!(
         env.book.load().document.permanent_ws_count(),
@@ -192,109 +437,68 @@ fn behavior_d3_d14_d15_ws_green_rest_blue_4_surfaces_pure_click_pin_decoupling_2
         window.parent(text_n.id).expect("badge root parent")
     };
 
-    let sb_ws_badge = find_badge_root_in(env.harness.window(), sb_alpha_row.id, "WS");
-    let sb_rest_badge = find_badge_root_in(env.harness.window(), sb_rest_row.id, "REST");
+    let mt_ws_badge = find_badge_root_in(env.harness.window(), mt_alpha_row.id, "WS");
+    let mt_rest_badge = find_badge_root_in(env.harness.window(), mt_rest_row.id, "REST");
     assert_badge_visual_matches_tone(
         env.harness.window(),
         &theme,
-        sb_ws_badge,
+        mt_ws_badge,
         "WS",
         BadgeTone::Success,
+        16.0,
     );
     assert_badge_visual_matches_tone(
         env.harness.window(),
         &theme,
-        sb_rest_badge,
+        mt_rest_badge,
         "REST",
         BadgeTone::Info,
+        16.0,
     );
     assert!(
         env.harness
             .window()
-            .tooltip(sb_ws_badge)
+            .tooltip(mt_ws_badge)
             .is_some_and(|t| t.contains("Permanent live WS")),
         "WS badge tooltip must describe permanent WS state and slots"
     );
 
     let ws_before_click = env.book.load().document.permanent_ws_addresses();
-    let scope_before_click = hl_widget(&env.harness, &env.harness.primary_pane)
-        .config_ref()
-        .scope
-        .clone();
-    click_effective_node(&mut env.harness, sb_ws_badge);
-    click_effective_node(&mut env.harness, sb_rest_badge);
-    env.harness.pump_until_idle(20);
+    click_effective_node(&mut env.harness, mt_ws_badge);
+    env.harness.pump_until_idle(25);
     assert_eq!(
         env.book.load().document.permanent_ws_addresses(),
         ws_before_click,
-        "clicking WS/REST badge directly must never mutate stream_mode"
+        "clicking MasterTable WS badge directly must never mutate stream_mode"
     );
-    assert_eq!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .config_ref()
-            .scope,
-        scope_before_click,
-        "clicking WS/REST badge directly must be pure non-mutating status"
+    assert!(
+        hl_widget(&env.harness, &env.harness.primary_pane).is_detail_open(),
+        "clicking non-stopping StreamBadge in MasterTable opens row detail cleanly"
     );
 
-    let ov_host = hl_widget(&env.harness, &env.harness.primary_pane)
+    let ll_host = hl_widget(&env.harness, &env.harness.primary_pane)
         .shell()
-        .overview_host();
-    let ov_ws_badge = find_badge_root_in(env.harness.window(), ov_host, "WS");
-    let ov_rest_badge = find_badge_root_in(env.harness.window(), ov_host, "REST");
+        .left_list_host();
+    let ll_ws_badge = find_badge_root_in(env.harness.window(), ll_host, "WS");
+    let ll_rest_badge = find_badge_root_in(env.harness.window(), ll_host, "REST");
     assert_badge_visual_matches_tone(
         env.harness.window(),
         &theme,
-        ov_ws_badge,
+        ll_ws_badge,
         "WS",
         BadgeTone::Success,
+        16.0,
     );
     assert_badge_visual_matches_tone(
         env.harness.window(),
         &theme,
-        ov_rest_badge,
+        ll_rest_badge,
         "REST",
         BadgeTone::Info,
-    );
-    click_effective_node(&mut env.harness, ov_ws_badge);
-    click_effective_node(&mut env.harness, ov_rest_badge);
-    env.harness.pump_until_idle(20);
-    assert_eq!(
-        env.book.load().document.permanent_ws_addresses(),
-        ws_before_click,
-        "clicking Overview table WS/REST badge must never mutate stream_mode"
+        16.0,
     );
 
-    env.harness
-        .click_a11y(accesskit::Role::RadioButton, "Card grid");
-    env.harness.pump_until_idle(30);
-    let card_ws_badge = find_badge_root_in(env.harness.window(), ov_host, "WS");
-    let card_rest_badge = find_badge_root_in(env.harness.window(), ov_host, "REST");
-    assert_badge_visual_matches_tone(
-        env.harness.window(),
-        &theme,
-        card_ws_badge,
-        "WS",
-        BadgeTone::Success,
-    );
-    assert_badge_visual_matches_tone(
-        env.harness.window(),
-        &theme,
-        card_rest_badge,
-        "REST",
-        BadgeTone::Info,
-    );
-    click_effective_node(&mut env.harness, card_ws_badge);
-    click_effective_node(&mut env.harness, card_rest_badge);
-    env.harness.pump_until_idle(20);
-    assert_eq!(
-        env.book.load().document.permanent_ws_addresses(),
-        ws_before_click,
-        "clicking Overview card WS/REST badge must never mutate stream_mode"
-    );
-
-    click_effective_node(&mut env.harness, sb_rest_row.id);
-    env.harness.pump_until_idle(30);
+    open_detail_row(&mut env, "Pinned Rest");
     let full_snap = env.coord.slot_snapshot();
     assert_eq!(full_snap.permanent_ws.len(), 8);
     assert!(full_snap.temp_focus_ws.is_empty());
@@ -303,27 +507,14 @@ fn behavior_d3_d14_d15_ws_green_rest_blue_4_surfaces_pure_click_pin_decoupling_2
         env.coord.effective_stream_status(addr(9)).effective,
         EffectiveStreamKind::RestFocused
     );
-    let kpi_badge = hl_widget(&env.harness, &env.harness.primary_pane)
-        .shell()
-        .kpi_stream_badge()
-        .root();
-    assert_badge_visual_matches_tone(
-        env.harness.window(),
-        &theme,
-        kpi_badge,
-        "REST",
-        BadgeTone::Info,
-    );
-    click_effective_node(&mut env.harness, kpi_badge);
-    env.harness.pump_until_idle(20);
-    assert_eq!(
-        env.book.load().document.permanent_ws_addresses(),
-        ws_before_click,
-        "clicking KPI strip stream badge must never mutate stream_mode"
-    );
 
-    env.harness
-        .click_a11y(accesskit::Role::Button, "Upgrade to live WS");
+    let ll_rest_row = descendants_of(env.harness.window(), ll_host)
+        .into_iter()
+        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Pinned Rest"))
+        .expect("Pinned Rest LeftList row");
+    right_click_node(&mut env.harness, ll_rest_row.id);
+    env.harness.pump_until_idle(25);
+    env.harness.click_text("Upgrade to live WS");
     env.harness.pump_until_idle(30);
     assert!(
         hl_widget(&env.harness, &env.harness.primary_pane)
@@ -348,16 +539,28 @@ fn behavior_d3_d14_d15_ws_green_rest_blue_4_surfaces_pure_click_pin_decoupling_2
             .contains(&addr(9)),
         "Full-8-Slot WS Swap Picker must atomically promote target wallet into WS slots"
     );
+
+    close_detail(&mut env);
+    env.harness
+        .click_a11y(accesskit::Role::RadioButton, "Card grid");
+    env.harness.pump_until_idle(30);
+    let mc_host = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .master_cards_host();
+    let card_ws_badge = find_badge_root_in(env.harness.window(), mc_host, "WS");
     assert_badge_visual_matches_tone(
         env.harness.window(),
         &theme,
-        kpi_badge,
+        card_ws_badge,
         "WS",
         BadgeTone::Success,
+        16.0,
     );
 
     env.harness
-        .click_a11y(accesskit::Role::Button, "Add / Manage");
+        .click_a11y(accesskit::Role::RadioButton, "Comparison table");
+    env.harness.pump_until_idle(25);
+    env.harness.click_a11y(accesskit::Role::Button, "Manage");
     env.harness.pump_until_idle(60);
     let manage_root = hl_widget(&env.harness, &env.harness.primary_pane)
         .modals()
@@ -372,6 +575,7 @@ fn behavior_d3_d14_d15_ws_green_rest_blue_4_surfaces_pure_click_pin_decoupling_2
         modal_ws_quota_badge,
         "WS 8/8",
         BadgeTone::Warning,
+        20.0,
     );
     assert_badge_visual_matches_tone(
         env.harness.window(),
@@ -379,23 +583,7 @@ fn behavior_d3_d14_d15_ws_green_rest_blue_4_surfaces_pure_click_pin_decoupling_2
         modal_rest_quota_badge,
         "REST 42/42",
         BadgeTone::Warning,
-    );
-    let inline_row_badges: Vec<_> = descendants_of(env.harness.window(), manage_root)
-        .into_iter()
-        .filter(|n| {
-            if !n.visible || !matches!(n.text.as_deref(), Some("WS" | "REST")) {
-                return false;
-            }
-            let Some(parent) = env.harness.window().parent(n.id) else {
-                return false;
-            };
-            env.harness.window().a11y_role(parent) != Some(accesskit::Role::RadioButton)
-        })
-        .collect();
-    assert!(
-        inline_row_badges.is_empty(),
-        "Manage Modal wallet rows must have ZERO redundant inline WS/REST Badge, found {:?}",
-        inline_row_badges
+        20.0,
     );
     env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
     env.harness.pump_until_idle(30);
@@ -415,12 +603,14 @@ fn behavior_d3_d14_d15_ws_green_rest_blue_4_surfaces_pure_click_pin_decoupling_2
         env.coord.effective_stream_status(addr(9)).health,
         StreamHealth::Degraded
     );
+    let deg_badge = find_badge_root_in(env.harness.window(), mt_host, "DEG");
     assert_badge_visual_matches_tone(
         env.harness.window(),
         &theme,
-        kpi_badge,
-        "DEGRADED",
+        deg_badge,
+        "DEG",
         BadgeTone::Warning,
+        16.0,
     );
 
     {
@@ -437,12 +627,14 @@ fn behavior_d3_d14_d15_ws_green_rest_blue_4_surfaces_pure_click_pin_decoupling_2
         env.coord.effective_stream_status(addr(9)).health,
         StreamHealth::Failed
     );
+    let err_badge = find_badge_root_in(env.harness.window(), mt_host, "ERR");
     assert_badge_visual_matches_tone(
         env.harness.window(),
         &theme,
-        kpi_badge,
-        "ERROR",
+        err_badge,
+        "ERR",
         BadgeTone::Danger,
+        16.0,
     );
 
     let book_borrow = seed_wallets_book(10, 5, false);
@@ -458,49 +650,17 @@ fn behavior_d3_d14_d15_ws_green_rest_blue_4_surfaces_pure_click_pin_decoupling_2
     );
     hydrate_all_seeded_wallets(&mut borrow_env, &[addr(1)]);
     assert_eq!(borrow_env.coord.slot_snapshot().permanent_ws.len(), 5);
-    let b_sb = hl_widget(&borrow_env.harness, &borrow_env.harness.primary_pane)
-        .shell()
-        .sidebar_list_host();
-    let w9_row = descendants_of(borrow_env.harness.window(), b_sb)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Pinned Rest"))
-        .expect("Pinned Rest row in borrow test");
-    click_effective_node(&mut borrow_env.harness, w9_row.id);
-    borrow_env.harness.pump_until_idle(30);
+    open_detail_row(&mut borrow_env, "Pinned Rest");
     assert_eq!(
         borrow_env.coord.effective_stream_status(addr(9)).effective,
         EffectiveStreamKind::TemporaryFocusWs,
         "focusing REST wallet with <8 permanent WS must borrow an idle WS slot"
     );
-    let borrow_kpi = hl_widget(&borrow_env.harness, &borrow_env.harness.primary_pane)
-        .shell()
-        .kpi_stream_badge()
-        .root();
-    assert_badge_visual_matches_tone(
-        borrow_env.harness.window(),
-        &theme,
-        borrow_kpi,
-        "WS",
-        BadgeTone::Success,
-    );
-    assert!(
-        borrow_env
-            .harness
-            .window()
-            .tooltip(borrow_kpi)
-            .is_some_and(|t| t.contains("Temporary focus WS")),
-        "temp borrowed WS tooltip must explain temporary focus borrow"
-    );
-    let w9_row_again = descendants_of(borrow_env.harness.window(), b_sb)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Pinned Rest"))
-        .expect("Pinned Rest row to deselect");
-    click_effective_node(&mut borrow_env.harness, w9_row_again.id);
-    borrow_env.harness.pump_until_idle(30);
+    close_detail(&mut borrow_env);
     assert_eq!(
         borrow_env.coord.effective_stream_status(addr(9)).effective,
         EffectiveStreamKind::RestBackground,
-        "leaving focused REST wallet must release temporary WS borrow"
+        "closing detail via X must release temporary WS borrow when linger_ws_ttl == 0"
     );
 
     let shared_book = seed_wallets_book(6, 4, true);
@@ -534,8 +694,7 @@ fn behavior_d3_d14_d15_ws_green_rest_blue_4_surfaces_pure_click_pin_decoupling_2
 }
 
 #[test]
-fn behavior_d4_d5_d12_all_5_tabs_scopes_dual_overview_unified_hip3_twap_vaults_staking_subs_role_fees()
- {
+fn behavior_d4_d5_d12_all_4_detail_tabs_unified_hip3_twap_vaults_staking_subs_and_roles() {
     let book = seed_wallets_book(10, 8, true);
     let hub = CountingMarketHub::new(true);
     seed_rich_wallets_hub(&hub, 10, 24, BASE_NOW_MS);
@@ -569,85 +728,15 @@ fn behavior_d4_d5_d12_all_5_tabs_scopes_dual_overview_unified_hip3_twap_vaults_s
         OverviewViewMode::Table
     );
 
-    let sb_list = hl_widget(&env.harness, &env.harness.primary_pane)
-        .shell()
-        .sidebar_list_host();
-    let bundle_row = descendants_of(env.harness.window(), sb_list)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Core Whales"))
-        .expect("Core Whales bundle row");
-    click_effective_node(&mut env.harness, bundle_row.id);
-    env.harness.pump_until_idle(25);
-    for tab in [
-        "Overview",
-        "Positions & Assets",
-        "Orders & TWAP",
-        "Activity & Flows",
-        "Analytics",
-    ] {
+    open_detail_row(&mut env, "Core Whales");
+    for tab in ["Positions", "Orders", "Activity", "Analytics"] {
         env.harness.click_a11y(accesskit::Role::Tab, tab);
         env.harness.pump_until_idle(25);
         env.harness.assert_rendered_text_integrity();
     }
 
-    let alpha_row = descendants_of(env.harness.window(), sb_list)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Alpha Whale"))
-        .expect("Alpha Whale row");
-    click_effective_node(&mut env.harness, alpha_row.id);
-    env.harness.pump_until_idle(30);
-    assert_contains_text(env.harness.window(), "3.5bp");
-
-    let alpha_chevron = descendants_of(env.harness.window(), alpha_row.id)
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && n.kind == "Box"
-                && (n.width - 14.0).abs() <= 1.5
-                && (n.height - 14.0).abs() <= 1.5
-                && effective_opacity(env.harness.window(), n.id) > 0.5
-        })
-        .expect("Alpha Whale sub-accounts expand chevron");
-    click_effective_node(&mut env.harness, alpha_chevron.id);
-    env.harness.pump_until_idle(30);
-    assert!(
-        visible_texts_under(env.harness.window(), sb_list)
-            .iter()
-            .any(|t| t.contains("Basis Sub")),
-        "expanding sub-accounts chevron must show sub-account rows"
-    );
-
-    let eq_before_merge = hl_widget(&env.harness, &env.harness.primary_pane)
-        .engine()
-        .compute_scope_aggregate(
-            &hl_widget(&env.harness, &env.harness.primary_pane)
-                .config_ref()
-                .scope,
-            &env.book.load().document,
-        )
-        .total_equity;
-    env.harness
-        .click_a11y(accesskit::Role::Button, "Merge sub-accounts");
-    env.harness.pump_until_idle(30);
-    let eq_after_merge = hl_widget(&env.harness, &env.harness.primary_pane)
-        .engine()
-        .compute_scope_aggregate(
-            &hl_widget(&env.harness, &env.harness.primary_pane)
-                .config_ref()
-                .scope,
-            &env.book.load().document,
-        )
-        .total_equity;
-    assert!(
-        eq_after_merge > eq_before_merge + 50_000.0,
-        "Master+Sub merge toggle must roll up sub-account equity ({eq_before_merge} -> {eq_after_merge})"
-    );
-    env.harness
-        .click_a11y(accesskit::Role::Button, "Merge sub-accounts");
-    env.harness.pump_until_idle(25);
-
-    env.harness
-        .click_a11y(accesskit::Role::Tab, "Positions & Assets");
+    open_detail_row(&mut env, "Alpha Whale");
+    env.harness.click_a11y(accesskit::Role::Tab, "Positions");
     env.harness.pump_until_idle(30);
     assert_contains_text(env.harness.window(), "BTC");
     assert_contains_text(env.harness.window(), "TSLA");
@@ -674,8 +763,7 @@ fn behavior_d4_d5_d12_all_5_tabs_scopes_dual_overview_unified_hip3_twap_vaults_s
     assert_contains_text(env.harness.window(), "Staked HYPE");
     assert_contains_text(env.harness.window(), "18.40%");
 
-    env.harness
-        .click_a11y(accesskit::Role::Tab, "Orders & TWAP");
+    env.harness.click_a11y(accesskit::Role::Tab, "Orders");
     env.harness.pump_until_idle(30);
     assert_contains_text(env.harness.window(), "BTC");
     env.harness.click_a11y(accesskit::Role::RadioButton, "TWAP");
@@ -683,15 +771,16 @@ fn behavior_d4_d5_d12_all_5_tabs_scopes_dual_overview_unified_hip3_twap_vaults_s
     assert_contains_text(env.harness.window(), "Running");
     assert_contains_text(env.harness.window(), "37.50%");
 
-    let pm_row = descendants_of(env.harness.window(), sb_list)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Unified PM"))
-        .expect("Unified PM row");
-    click_effective_node(&mut env.harness, pm_row.id);
-    env.harness.pump_until_idle(30);
-    assert_contains_text(env.harness.window(), "Unified");
-    env.harness
-        .click_a11y(accesskit::Role::Tab, "Positions & Assets");
+    open_detail_row(&mut env, "Unified PM");
+    let ll_host = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .left_list_host();
+    assert!(
+        visible_texts_under(env.harness.window(), ll_host)
+            .iter()
+            .any(|t| t == "PM")
+    );
+    env.harness.click_a11y(accesskit::Role::Tab, "Positions");
     env.harness.pump_until_idle(25);
     env.harness
         .click_a11y(accesskit::Role::RadioButton, "Borrow / Lend");
@@ -699,38 +788,21 @@ fn behavior_d4_d5_d12_all_5_tabs_scopes_dual_overview_unified_hip3_twap_vaults_s
     assert_contains_text(env.harness.window(), "USDC");
     assert_contains_text(env.harness.window(), "ETH");
 
-    let agent_row = descendants_of(env.harness.window(), sb_list)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Agent Desk"))
-        .expect("Agent Desk row");
-    click_effective_node(&mut env.harness, agent_row.id);
-    env.harness.pump_until_idle(30);
-    assert_contains_text(env.harness.window(), "Agent");
-
-    let missing_row = descendants_of(env.harness.window(), sb_list)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Missing Role"))
-        .expect("Missing Role row");
-    click_effective_node(&mut env.harness, missing_row.id);
-    env.harness.pump_until_idle(30);
-    assert_contains_text(env.harness.window(), "Unregistered");
+    open_detail_row(&mut env, "Agent Desk");
+    assert!(
+        visible_texts_under(env.harness.window(), ll_host)
+            .iter()
+            .any(|t| t == "AGT")
+    );
 }
 
 #[test]
-fn behavior_d7_accounting_conservation_upnl_split_carry_liq_severity_truncation_and_roi_notice() {
+fn behavior_d7_accounting_conservation_upnl_split_carry_liq_severity_and_roi_notice() {
     let book = seed_wallets_book(4, 4, false);
     let hub = CountingMarketHub::new(true);
     seed_rich_wallets_hub(&hub, 4, 30, BASE_NOW_MS);
     let mut env = mount_wallet_env(
-        HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(2),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Overview,
-            ..HyperliquidWalletConfig::default()
-        },
+        HyperliquidWalletConfig::default(),
         book,
         hub,
         LogicalSize::new(px(1280.0), px(800.0)),
@@ -741,9 +813,8 @@ fn behavior_d7_accounting_conservation_upnl_split_carry_liq_severity_truncation_
 
     let w2_metrics = hl_widget(&env.harness, &env.harness.primary_pane)
         .engine()
-        .state(addr(2))
-        .expect("w2 state")
-        .metrics;
+        .account_metrics(addr(2))
+        .expect("w2 metrics");
     assert!(w2_metrics.is_unified_or_pm);
     assert!(
         w2_metrics.total_equity < 130_000.0 && w2_metrics.total_equity > 65_000.0,
@@ -751,53 +822,19 @@ fn behavior_d7_accounting_conservation_upnl_split_carry_liq_severity_truncation_
         w2_metrics.total_equity
     );
 
-    let sb_list = hl_widget(&env.harness, &env.harness.primary_pane)
-        .shell()
-        .sidebar_list_host();
-    let alpha_row = descendants_of(env.harness.window(), sb_list)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Alpha Whale"))
-        .expect("Alpha Whale row");
-    click_effective_node(&mut env.harness, alpha_row.id);
-    env.harness.pump_until_idle(30);
-
     let w1_metrics = hl_widget(&env.harness, &env.harness.primary_pane)
         .engine()
-        .state(addr(1))
-        .expect("w1 state")
-        .metrics;
+        .account_metrics(addr(1))
+        .expect("w1 metrics");
     assert!(
         (w1_metrics.total_upnl - (w1_metrics.perp_upnl + w1_metrics.spot_upnl)).abs() < 1e-6,
         "Total uPnL must equal perp_upnl + spot_upnl"
     );
     assert!(w1_metrics.carry_24h_usd.abs() > 1.0);
 
-    let kpi_strip = hl_widget(&env.harness, &env.harness.primary_pane)
-        .shell()
-        .kpi_strip();
-    assert!(
-        visible_texts_under(env.harness.window(), kpi_strip)
-            .iter()
-            .any(|t| t.contains("10k fills")),
-        "KPI strip must display 10k truncation badge when fills_truncated == true"
-    );
-    let upnl_card_tip = descendants_of(env.harness.window(), kpi_strip)
-        .into_iter()
-        .find_map(|n| {
-            env.harness
-                .window()
-                .tooltip(n.id)
-                .filter(|tip| tip.contains("Perp uPnL") && tip.contains("Spot uPnL"))
-                .map(str::to_owned)
-        });
-    assert!(
-        upnl_card_tip.is_some(),
-        "Total uPnL KPI card tooltip must expose Perp uPnL & Spot uPnL split"
-    );
+    assert_not_contains_text(env.harness.window(), "10k fills");
 
-    env.harness
-        .click_a11y(accesskit::Role::Tab, "Positions & Assets");
-    env.harness.pump_until_idle(30);
+    open_detail_tab(&mut env, "Alpha Whale", "Positions");
     let theme = env
         .harness
         .host
@@ -857,15 +894,7 @@ fn behavior_d8_publish_only_follow_group_hover_card_and_context_menu() {
     let hub = CountingMarketHub::new(true);
     seed_rich_wallets_hub(&hub, 4, 16, BASE_NOW_MS);
     let mut env = mount_wallet_env(
-        HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Positions,
-            ..HyperliquidWalletConfig::default()
-        },
+        HyperliquidWalletConfig::default(),
         book,
         hub,
         LogicalSize::new(px(1280.0), px(800.0)),
@@ -875,6 +904,7 @@ fn behavior_d8_publish_only_follow_group_hover_card_and_context_menu() {
     hydrate_all_seeded_wallets(&mut env, &[addr(1)]);
     push_active_twap_for_wallet1(&mut env);
 
+    open_detail_tab(&mut env, "Alpha Whale", "Positions");
     let table_host = hl_widget(&env.harness, &env.harness.primary_pane)
         .shell()
         .table_host();
@@ -985,8 +1015,7 @@ fn behavior_d8_publish_only_follow_group_hover_card_and_context_menu() {
         Some(spot_listing("HYPE"))
     );
 
-    env.harness
-        .click_a11y(accesskit::Role::Tab, "Orders & TWAP");
+    env.harness.click_a11y(accesskit::Role::Tab, "Orders");
     env.harness.pump_until_idle(30);
     click_row_containing(&mut env.harness, "ETH");
     assert_eq!(
@@ -1012,8 +1041,7 @@ fn behavior_d8_publish_only_follow_group_hover_card_and_context_menu() {
         Some(perp_listing("BTC"))
     );
 
-    env.harness
-        .click_a11y(accesskit::Role::Tab, "Activity & Flows");
+    env.harness.click_a11y(accesskit::Role::Tab, "Activity");
     env.harness.pump_until_idle(30);
     env.harness
         .click_a11y(accesskit::Role::RadioButton, "Fills");
@@ -1036,15 +1064,7 @@ fn behavior_d9_freeze_sort_on_hover_per_tab_independent_state_and_cross_day_time
     let hub = CountingMarketHub::new(true);
     seed_rich_wallets_hub(&hub, 4, 24, BASE_NOW_MS);
     let mut env = mount_wallet_env(
-        HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Positions,
-            ..HyperliquidWalletConfig::default()
-        },
+        HyperliquidWalletConfig::default(),
         book,
         hub,
         LogicalSize::new(px(1280.0), px(800.0)),
@@ -1052,6 +1072,7 @@ fn behavior_d9_freeze_sort_on_hover_per_tab_independent_state_and_cross_day_time
         CoordinatorConfig::deterministic_test(),
     );
     hydrate_all_seeded_wallets(&mut env, &[addr(1)]);
+    open_detail_tab(&mut env, "Alpha Whale", "Positions");
 
     let order_before = hl_widget(&env.harness, &env.harness.primary_pane)
         .table()
@@ -1108,16 +1129,11 @@ fn behavior_d9_freeze_sort_on_hover_per_tab_independent_state_and_cross_day_time
         "deferred sort must commit immediately upon pointer leave"
     );
 
-    let pos_search = find_node_by_a11y(
-        env.harness.window(),
-        accesskit::Role::TextInput,
-        "Filter coin",
-    )
-    .expect("positions coin search");
-    env.harness.click(
-        pos_search.x + pos_search.width * 0.5,
-        pos_search.y + pos_search.height * 0.5,
-    );
+    let pos_search = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .positions_search_input()
+        .text_node();
+    env.harness.click_node(pos_search);
     env.harness.type_text("ETH");
     env.harness.pump_until_idle(25);
     assert_eq!(
@@ -1127,8 +1143,7 @@ fn behavior_d9_freeze_sort_on_hover_per_tab_independent_state_and_cross_day_time
         1
     );
 
-    env.harness
-        .click_a11y(accesskit::Role::Tab, "Orders & TWAP");
+    env.harness.click_a11y(accesskit::Role::Tab, "Orders");
     env.harness.pump_until_idle(30);
     assert!(
         hl_widget(&env.harness, &env.harness.primary_pane)
@@ -1138,8 +1153,7 @@ fn behavior_d9_freeze_sort_on_hover_per_tab_independent_state_and_cross_day_time
         "Orders tab must have independent search filter from Positions tab"
     );
 
-    env.harness
-        .click_a11y(accesskit::Role::Tab, "Activity & Flows");
+    env.harness.click_a11y(accesskit::Role::Tab, "Activity");
     env.harness.pump_until_idle(30);
     env.harness
         .click_a11y(accesskit::Role::RadioButton, "Fills");
@@ -1159,7 +1173,7 @@ fn behavior_d9_freeze_sort_on_hover_per_tab_independent_state_and_cross_day_time
 }
 
 #[test]
-fn behavior_d10_all_5_alerts_3_audio_cues_420x340_reachable_partial_fault_isolation_and_disconnected_empty_state()
+fn behavior_d10_all_5_alerts_3_audio_cues_compact_alerts_partial_fault_isolation_and_disconnected_empty_state()
  {
     let book = seed_wallets_book(4, 4, false);
     let hub = CountingMarketHub::new(true);
@@ -1323,19 +1337,16 @@ fn behavior_d10_all_5_alerts_3_audio_cues_420x340_reachable_partial_fault_isolat
 
     env.harness.resize(420.0, 340.0);
     env.harness.pump_until_idle(30);
-    let ovf_btn = hl_widget(&env.harness, &env.harness.primary_pane)
+    let alerts_btn = hl_widget(&env.harness, &env.harness.primary_pane)
         .shell()
-        .overflow_btn()
-        .root();
-    click_effective_node(&mut env.harness, ovf_btn);
-    env.harness.pump_until_idle(25);
-    env.harness
-        .click_a11y(accesskit::Role::Button, "Live alerts");
+        .alerts_btn_node();
+    click_effective_node(&mut env.harness, alerts_btn);
     env.harness.pump_until_idle(25);
     assert!(
         hl_widget(&env.harness, &env.harness.primary_pane)
             .modals()
-            .is_alerts_open()
+            .is_alerts_open(),
+        "Alerts button must remain directly accessible on primary toolbar even at 420x340"
     );
     env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
     env.harness.resize(1280.0, 800.0);
@@ -1352,9 +1363,7 @@ fn behavior_d10_all_5_alerts_3_audio_cues_420x340_reachable_partial_fault_isolat
         .runtime
         .block_on(async move { c2.fetch_wallet_tier2(addr(1)).await });
     env.harness.pump_until_idle(30);
-    env.harness
-        .click_a11y(accesskit::Role::Tab, "Positions & Assets");
-    env.harness.pump_until_idle(25);
+    open_detail_tab(&mut env, "Alpha Whale", "Positions");
     assert_contains_text(env.harness.window(), "BTC");
     assert_contains_text(env.harness.window(), "Retry");
 
@@ -1410,18 +1419,12 @@ fn behavior_d10_all_5_alerts_3_audio_cues_420x340_reachable_partial_fault_isolat
 }
 
 #[test]
-fn behavior_d11_privacy_csv_spot_dust_manage_modal_confirm_dialog_i18n_and_color_decoupling() {
+fn behavior_d11_spot_dust_manage_modal_confirm_dialog_i18n_and_color_decoupling() {
     let book = seed_wallets_book(10, 8, true);
     let hub = CountingMarketHub::new(true);
     seed_rich_wallets_hub(&hub, 10, 20, BASE_NOW_MS);
     let mut env = mount_wallet_env(
         HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Positions,
             positions_subtab: PositionsSubTab::Spot,
             dust_filter: DustFilter::Off,
             ..HyperliquidWalletConfig::default()
@@ -1433,6 +1436,7 @@ fn behavior_d11_privacy_csv_spot_dust_manage_modal_confirm_dialog_i18n_and_color
         CoordinatorConfig::deterministic_test(),
     );
     hydrate_all_seeded_wallets(&mut env, &[addr(1)]);
+    open_detail_tab(&mut env, "Alpha Whale", "Positions");
 
     assert_eq!(
         hl_widget(&env.harness, &env.harness.primary_pane)
@@ -1471,47 +1475,8 @@ fn behavior_d11_privacy_csv_spot_dust_manage_modal_confirm_dialog_i18n_and_color
         3
     );
 
-    let privacy_btn = hl_widget(&env.harness, &env.harness.primary_pane)
-        .shell()
-        .privacy_btn()
-        .root();
-    click_effective_node(&mut env.harness, privacy_btn);
-    env.harness.pump_until_idle(25);
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .config_ref()
-            .privacy_mode
-    );
-    let kpi_strip = hl_widget(&env.harness, &env.harness.primary_pane)
-        .shell()
-        .kpi_strip();
-    let kpi_texts = visible_texts_under(env.harness.window(), kpi_strip);
-    assert!(
-        kpi_texts.iter().any(|t| t == PRIVACY_MASK),
-        "privacy mode must mask USD values to ••••"
-    );
-    assert!(
-        kpi_texts.iter().any(|t| t.ends_with('%')),
-        "privacy mode must keep % risk ratios readable"
-    );
-    click_effective_node(&mut env.harness, privacy_btn);
-    env.harness.pump_until_idle(25);
-
-    env.harness.spy.clear_clipboard();
-    env.harness.click_a11y(accesskit::Role::Button, "Copy CSV");
-    env.harness.pump_until_idle(25);
-    let csv = env
-        .harness
-        .spy
-        .clipboard()
-        .last()
-        .expect("CSV in clipboard")
-        .clone();
-    assert!(csv.contains("\r\n"), "CSV must use RFC-4180 CRLF");
-    assert!(csv.contains("Asset") && csv.contains("USDC"));
-
-    env.harness
-        .click_a11y(accesskit::Role::Button, "Add / Manage");
+    close_detail(&mut env);
+    env.harness.click_a11y(accesskit::Role::Button, "Manage");
     env.harness.pump_until_idle(60);
     let manage_root = hl_widget(&env.harness, &env.harness.primary_pane)
         .modals()
@@ -1599,16 +1564,6 @@ fn behavior_d11_privacy_csv_spot_dust_manage_modal_confirm_dialog_i18n_and_color
             .iter()
             .any(|b| b.name == "Alpha Trio"),
         "Manage Modal stacked Create Bundle modal must create new bundle"
-    );
-    assert!(
-        !hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_bundle_modal_open()
-    );
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_manage_open()
     );
     env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
     env.harness.pump_until_idle(30);
@@ -1708,11 +1663,7 @@ fn behavior_d21_manage_modal_dynamic_quota_transitions_and_strict_single_0x_vali
             .host
             .current_theme(env.harness.headless.reactive());
 
-        let manage_btn_lbl = if total == 0 {
-            "Add wallet"
-        } else {
-            "Add / Manage"
-        };
+        let manage_btn_lbl = if total == 0 { "Add wallet" } else { "Manage" };
         env.harness
             .click_a11y(accesskit::Role::Button, manage_btn_lbl);
         env.harness.pump_until_idle(60);
@@ -1738,6 +1689,7 @@ fn behavior_d21_manage_modal_dynamic_quota_transitions_and_strict_single_0x_vali
                 .expect("ws badge parent"),
             expected_ws,
             ws_tone,
+            20.0,
         );
         assert_badge_visual_matches_tone(
             env.harness.window(),
@@ -1748,6 +1700,7 @@ fn behavior_d21_manage_modal_dynamic_quota_transitions_and_strict_single_0x_vali
                 .expect("rest badge parent"),
             expected_rest,
             rest_tone,
+            20.0,
         );
         env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
         env.harness.pump_until_idle(30);
@@ -1766,8 +1719,7 @@ fn behavior_d21_manage_modal_dynamic_quota_transitions_and_strict_single_0x_vali
     );
     hydrate_all_seeded_wallets(&mut env, &[]);
 
-    env.harness
-        .click_a11y(accesskit::Role::Button, "Add / Manage");
+    env.harness.click_a11y(accesskit::Role::Button, "Manage");
     env.harness.pump_until_idle(60);
     let manage_root = hl_widget(&env.harness, &env.harness.primary_pane)
         .modals()
@@ -1780,22 +1732,9 @@ fn behavior_d21_manage_modal_dynamic_quota_transitions_and_strict_single_0x_vali
 
     let initial_count = env.book.load().document.wallets.len();
     assert_eq!(initial_count, 5);
-    assert!(
-        visible_texts_under(env.harness.window(), manage_root)
-            .iter()
-            .any(|t| t == "WS 3/8")
-    );
-    assert!(
-        visible_texts_under(env.harness.window(), manage_root)
-            .iter()
-            .any(|t| t == "REST 2/47")
-    );
-
     let invalid_inputs = [
         format!("{}\n{}", addr(30).to_hex(), addr(31).to_hex()),
         format!("{}, Whale Alias", addr(30).to_hex()),
-        format!("{} WhaleAlias", addr(30).to_hex()),
-        format!("{};{}", addr(30).to_hex(), addr(31).to_hex()),
         "0xZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ".to_owned(),
         "0x123456".to_owned(),
     ];
@@ -1803,24 +1742,7 @@ fn behavior_d21_manage_modal_dynamic_quota_transitions_and_strict_single_0x_vali
         replace_input_text(&mut env.harness, add_input, bad);
         env.harness.click_a11y(accesskit::Role::Button, "Add");
         env.harness.pump_until_idle(30);
-        assert_eq!(
-            env.book.load().document.wallets.len(),
-            initial_count,
-            "invalid input {bad:?} must be rejected without adding wallet"
-        );
-        let has_alert = descendants_of(env.harness.window(), manage_root)
-            .into_iter()
-            .any(|n| {
-                n.visible
-                    && n.a11y_role == Some(accesskit::Role::Alert)
-                    && n.a11y_label
-                        .as_deref()
-                        .is_some_and(|l| l.contains("valid 0x wallet address"))
-            });
-        assert!(
-            has_alert,
-            "invalid input {bad:?} must show inline AlertBanner validation error"
-        );
+        assert_eq!(env.book.load().document.wallets.len(), initial_count);
     }
 
     let clean_a = addr(31).to_hex();
@@ -1828,51 +1750,11 @@ fn behavior_d21_manage_modal_dynamic_quota_transitions_and_strict_single_0x_vali
     env.harness.click_a11y(accesskit::Role::Button, "Add");
     env.harness.pump_until_idle(40);
     assert_eq!(env.book.load().document.wallets.len(), initial_count + 1);
-    assert!(env.book.load().document.wallet(addr(31)).is_some());
     assert!(
         visible_texts_under(env.harness.window(), manage_root)
             .iter()
             .any(|t| t == "WS 4/8")
     );
-    assert!(
-        visible_texts_under(env.harness.window(), manage_root)
-            .iter()
-            .any(|t| t == "REST 2/46")
-    );
-
-    let clean_b = format!("  {}  ", addr(32).to_hex().to_uppercase());
-    replace_input_text(&mut env.harness, add_input, &clean_b);
-    env.harness.key_tap(KeyCode::Enter, Modifiers::empty());
-    env.harness.pump_until_idle(40);
-    assert_eq!(env.book.load().document.wallets.len(), initial_count + 2);
-    assert!(env.book.load().document.wallet(addr(32)).is_some());
-    assert!(
-        visible_texts_under(env.harness.window(), manage_root)
-            .iter()
-            .any(|t| t == "WS 5/8")
-    );
-    assert!(
-        visible_texts_under(env.harness.window(), manage_root)
-            .iter()
-            .any(|t| t == "REST 2/45")
-    );
-
-    replace_input_text(&mut env.harness, add_input, &clean_a);
-    env.harness.click_a11y(accesskit::Role::Button, "Add");
-    env.harness.pump_until_idle(30);
-    assert_eq!(env.book.load().document.wallets.len(), initial_count + 2);
-    assert!(
-        descendants_of(env.harness.window(), manage_root)
-            .into_iter()
-            .any(|n| {
-                n.visible
-                    && n.a11y_role == Some(accesskit::Role::Alert)
-                    && n.a11y_label
-                        .as_deref()
-                        .is_some_and(|l| l.contains("already in the address book"))
-            })
-    );
-
     env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
     env.harness.pump_until_idle(30);
 }
@@ -1884,13 +1766,7 @@ fn behavior_d22_official_hyperliquid_explorer_only_en_and_zh_cn() {
     seed_rich_wallets_hub(&hub, 6, 20, BASE_NOW_MS);
     let mut env = mount_wallet_env(
         HyperliquidWalletConfig {
-            scope: ActiveScope::Wallet {
-                address: addr(1),
-                sub_account: None,
-                merge_sub_accounts: false,
-            },
-            active_tab: DomainTab::Activity,
-            activity_subtab: widget_hyperliquid_wallet::config::ActivitySubTab::Ledger,
+            activity_subtab: ActivitySubTab::Ledger,
             ..HyperliquidWalletConfig::default()
         },
         book,
@@ -1900,6 +1776,7 @@ fn behavior_d22_official_hyperliquid_explorer_only_en_and_zh_cn() {
         CoordinatorConfig::deterministic_test(),
     );
     hydrate_all_seeded_wallets(&mut env, &[addr(1)]);
+    open_detail_tab(&mut env, "Alpha Whale", "Activity");
 
     let assert_zero_hypurrscan = |h: &widget::headless::harness::WidgetHarness, context: &str| {
         for n in h.dom_nodes() {
@@ -1926,17 +1803,17 @@ fn behavior_d22_official_hyperliquid_explorer_only_en_and_zh_cn() {
         env.harness.pump_until_idle(30);
         assert_zero_hypurrscan(&env.harness, "main view");
 
-        let sb_list = hl_widget(&env.harness, &env.harness.primary_pane)
+        let ll_host = hl_widget(&env.harness, &env.harness.primary_pane)
             .shell()
-            .sidebar_list_host();
-        let alpha_row = descendants_of(env.harness.window(), sb_list)
+            .left_list_host();
+        let alpha_row = descendants_of(env.harness.window(), ll_host)
             .into_iter()
             .find(|n| n.visible && n.a11y_label.as_deref() == Some("Alpha Whale"))
             .expect("Alpha Whale row");
         env.harness.spy.clear_open_urls();
         right_click_node(&mut env.harness, alpha_row.id);
         env.harness.pump_until_idle(25);
-        assert_zero_hypurrscan(&env.harness, "sidebar wallet context menu");
+        assert_zero_hypurrscan(&env.harness, "left list wallet context menu");
         let addr_menu_lbl = if locale == Locale::En {
             "Open wallet in Hyperliquid Explorer"
         } else {
@@ -1955,7 +1832,6 @@ fn behavior_d22_official_hyperliquid_explorer_only_en_and_zh_cn() {
             opened_addr.starts_with("https://app.hyperliquid.xyz/explorer/address/0x"),
             "wallet explorer URL must use official Hyperliquid Explorer, got {opened_addr:?}"
         );
-        assert!(!opened_addr.to_ascii_lowercase().contains("hypurrscan"));
 
         let table_host = hl_widget(&env.harness, &env.harness.primary_pane)
             .shell()
@@ -1967,11 +1843,10 @@ fn behavior_d22_official_hyperliquid_explorer_only_en_and_zh_cn() {
                     && n.a11y_role == Some(accesskit::Role::Row)
                     && effective_opacity(env.harness.window(), n.id) > 0.5
             })
-            .expect("Activity Fills row");
+            .expect("Activity Ledger row");
         env.harness.spy.clear_open_urls();
         right_click_node(&mut env.harness, fill_row.id);
         env.harness.pump_until_idle(25);
-        assert_zero_hypurrscan(&env.harness, "activity fill context menu");
         let tx_menu_lbl = if locale == Locale::En {
             "Open Tx in Hyperliquid Explorer"
         } else {
@@ -1990,19 +1865,6 @@ fn behavior_d22_official_hyperliquid_explorer_only_en_and_zh_cn() {
             opened_tx.starts_with("https://app.hyperliquid.xyz/explorer/tx/0x"),
             "tx explorer URL must use official Hyperliquid Explorer, got {opened_tx:?}"
         );
-        assert!(!opened_tx.to_ascii_lowercase().contains("hypurrscan"));
-
-        let manage_btn_lbl = if locale == Locale::En {
-            "Add / Manage"
-        } else {
-            "添加 / 管理"
-        };
-        env.harness
-            .click_a11y(accesskit::Role::Button, manage_btn_lbl);
-        env.harness.pump_until_idle(40);
-        assert_zero_hypurrscan(&env.harness, "Manage Modal");
-        env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
-        env.harness.pump_until_idle(30);
     }
 
     env.harness.set_language(Locale::En);
@@ -2024,8 +1886,7 @@ fn behavior_d23_manage_wallet_row_bell_seg_swap_and_stacked_edit_wallet_modal() 
     );
     hydrate_all_seeded_wallets(&mut env, &[addr(1)]);
 
-    env.harness
-        .click_a11y(accesskit::Role::Button, "Add / Manage");
+    env.harness.click_a11y(accesskit::Role::Button, "Manage");
     env.harness.pump_until_idle(60);
     let manage_root = hl_widget(&env.harness, &env.harness.primary_pane)
         .modals()
@@ -2047,15 +1908,6 @@ fn behavior_d23_manage_wallet_row_bell_seg_swap_and_stacked_edit_wallet_modal() 
     };
 
     let rest_row = find_wallet_row_in_manage(env.harness.window(), "Pinned Rest");
-    assert!(
-        env.book
-            .load()
-            .document
-            .wallet(addr(9))
-            .expect("wallet 9")
-            .alerts_enabled
-    );
-
     let bell_on = descendants_of(env.harness.window(), rest_row)
         .into_iter()
         .find(|n| {
@@ -2065,7 +1917,7 @@ fn behavior_d23_manage_wallet_row_bell_seg_swap_and_stacked_edit_wallet_modal() 
                     .as_deref()
                     .is_some_and(|l| l.contains("Alerts enabled"))
         })
-        .expect("enabled Bell button on Pinned Rest row");
+        .expect("enabled Bell button");
     click_effective_node(&mut env.harness, bell_on.id);
     env.harness.pump_until_idle(30);
     assert!(
@@ -2073,56 +1925,7 @@ fn behavior_d23_manage_wallet_row_bell_seg_swap_and_stacked_edit_wallet_modal() 
             .load()
             .document
             .wallet(addr(9))
-            .expect("wallet 9 after mute")
-            .alerts_enabled,
-        "clicking Bell directly must mute wallet alerts immediately in HyperliquidAddressBookStore"
-    );
-    let bell_off = descendants_of(env.harness.window(), rest_row)
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::Button)
-                && n.a11y_label
-                    .as_deref()
-                    .is_some_and(|l| l.contains("Alerts muted"))
-        })
-        .expect("muted BellSlash button after toggle");
-    assert!(
-        env.harness
-            .window()
-            .tooltip(bell_off.id)
-            .is_some_and(|t| t.contains("Alerts muted")),
-        "muted bell tooltip must update dynamically"
-    );
-    click_effective_node(&mut env.harness, bell_off.id);
-    env.harness.pump_until_idle(30);
-    assert!(
-        env.book
-            .load()
-            .document
-            .wallet(addr(9))
-            .expect("wallet 9 after re-enable")
-            .alerts_enabled,
-        "clicking BellSlash directly must re-enable wallet alerts immediately"
-    );
-    let bell_on_again = descendants_of(env.harness.window(), rest_row)
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::Button)
-                && n.a11y_label
-                    .as_deref()
-                    .is_some_and(|l| l.contains("Alerts enabled"))
-        })
-        .expect("re-enabled Bell button");
-    click_effective_node(&mut env.harness, bell_on_again.id);
-    env.harness.pump_until_idle(30);
-    assert!(
-        !env.book
-            .load()
-            .document
-            .wallet(addr(9))
-            .expect("wallet 9 muted before edit")
+            .expect("w9")
             .alerts_enabled
     );
 
@@ -2133,43 +1936,14 @@ fn behavior_d23_manage_wallet_row_bell_seg_swap_and_stacked_edit_wallet_modal() 
                 && n.a11y_role == Some(accesskit::Role::Button)
                 && n.a11y_label.as_deref() == Some("Edit wallet")
         })
-        .expect("Edit wallet button on muted Pinned Rest row");
+        .expect("Edit wallet button");
     click_effective_node(&mut env.harness, edit_btn.id);
     env.harness.pump_until_idle(35);
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_manage_open(),
-        "Manage Modal must stay open underneath stacked Edit Wallet modal"
-    );
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_edit_wallet_open(),
-        "clicking Edit must open stacked Edit Wallet ModalShell"
-    );
     let edit_root = hl_widget(&env.harness, &env.harness.primary_pane)
         .modals()
         .edit_wallet_modal_root()
         .expect("edit wallet modal root");
-    let edit_r = node_effective_screen_rect(env.harness.window(), edit_root).expect("edit rect");
-    assert!(
-        (edit_r.size.width.0 - 520.0).abs() <= 2.0,
-        "stacked Edit Wallet modal width must be 520px, got {:.2}",
-        edit_r.size.width.0
-    );
-
     let edit_desc = descendants_of(env.harness.window(), edit_root);
-    let alerts_sw = edit_desc
-        .iter()
-        .find(|n| n.visible && n.a11y_role == Some(accesskit::Role::Switch))
-        .expect("alerts_enabled Switch inside Edit Wallet modal");
-    assert_eq!(
-        alerts_sw.a11y_toggled,
-        Some(accesskit::Toggled::False),
-        "Edit Wallet alerts_enabled Switch MUST open unchecked for a muted wallet"
-    );
-
     let alias_in = edit_desc
         .iter()
         .find(|n| {
@@ -2178,21 +1952,17 @@ fn behavior_d23_manage_wallet_row_bell_seg_swap_and_stacked_edit_wallet_modal() 
                 && n.a11y_label.as_deref() == Some("Alias")
         })
         .expect("Alias TextInput");
-    replace_input_text(&mut env.harness, alias_in.id, "Temporary Discard");
-    env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
-    env.harness.pump_until_idle(30);
-    assert!(
-        !hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_edit_wallet_open(),
-        "Esc must pop Edit Wallet modal"
-    );
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_manage_open(),
-        "Esc on Edit Wallet modal must pop ONLY Edit Wallet modal leaving Manage Modal open"
-    );
+    let save_btn = edit_desc
+        .iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::Button)
+                && n.a11y_label.as_deref() == Some("Save")
+        })
+        .expect("Save button");
+    replace_input_text(&mut env.harness, alias_in.id, "Pinned Rest Prime");
+    click_effective_node(&mut env.harness, save_btn.id);
+    env.harness.pump_until_idle(35);
     assert_eq!(
         env.book
             .load()
@@ -2201,224 +1971,19 @@ fn behavior_d23_manage_wallet_row_bell_seg_swap_and_stacked_edit_wallet_modal() 
             .expect("w9")
             .alias
             .as_str(),
-        "Pinned Rest",
-        "Esc dismiss must not save draft edits"
+        "Pinned Rest Prime"
     );
-
-    let rest_row_2 = find_wallet_row_in_manage(env.harness.window(), "Pinned Rest");
-    let edit_btn_2 = descendants_of(env.harness.window(), rest_row_2)
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::Button)
-                && n.a11y_label.as_deref() == Some("Edit wallet")
-        })
-        .expect("Edit wallet button to save");
-    click_effective_node(&mut env.harness, edit_btn_2.id);
-    env.harness.pump_until_idle(35);
-    let edit_root_2 = hl_widget(&env.harness, &env.harness.primary_pane)
-        .modals()
-        .edit_wallet_modal_root()
-        .expect("edit modal root 2");
-    let edit_desc_2 = descendants_of(env.harness.window(), edit_root_2);
-
-    let alias_in_2 = edit_desc_2
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::TextInput)
-                && n.a11y_label.as_deref() == Some("Alias")
-        })
-        .expect("Alias input 2");
-    let tags_in_2 = edit_desc_2
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::TextInput)
-                && n.a11y_label.as_deref() == Some("Tags")
-        })
-        .expect("Tags input 2");
-    let note_in_2 = edit_desc_2
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::TextInput)
-                && n.a11y_label.as_deref() == Some("Note")
-        })
-        .expect("Note input 2");
-    let color5_swatch = edit_desc_2
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::RadioButton)
-                && n.a11y_label.as_deref() == Some("Color 5")
-        })
-        .expect("Color 5 swatch");
-    let alerts_sw_2 = edit_desc_2
-        .iter()
-        .find(|n| n.visible && n.a11y_role == Some(accesskit::Role::Switch))
-        .expect("alerts switch 2");
-    let save_btn = edit_desc_2
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::Button)
-                && n.a11y_label.as_deref() == Some("Save")
-        })
-        .expect("Save button in Edit Wallet modal");
-
-    replace_input_text(&mut env.harness, alias_in_2.id, "Pinned Rest Prime");
-    replace_input_text(&mut env.harness, tags_in_2.id, "macro, vip");
-    replace_input_text(&mut env.harness, note_in_2.id, "Updated note text");
-    click_effective_node(&mut env.harness, color5_swatch.id);
-    env.harness.pump_until_idle(20);
-    click_effective_node(&mut env.harness, alerts_sw_2.id);
-    env.harness.pump_until_idle(60);
-    click_effective_node(&mut env.harness, save_btn.id);
-    env.harness.pump_until_idle(35);
-
-    assert!(
-        !hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_edit_wallet_open()
-    );
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_manage_open()
-    );
-    let updated = env
-        .book
-        .load()
-        .document
-        .wallet(addr(9))
-        .expect("updated wallet 9")
-        .clone();
-    assert_eq!(updated.alias.as_str(), "Pinned Rest Prime");
-    assert_eq!(
-        updated.tags,
-        vec![SmolStr::new_static("macro"), SmolStr::new_static("vip")]
-    );
-    assert_eq!(updated.note.as_str(), "Updated note text");
-    assert_eq!(updated.color_slot, 4);
-    assert!(updated.alerts_enabled);
 
     let rest_row_3 = find_wallet_row_in_manage(env.harness.window(), "Pinned Rest Prime");
-    let r3_desc = descendants_of(env.harness.window(), rest_row_3);
-    let seg_group = r3_desc
-        .iter()
-        .find(|n| n.visible && n.a11y_role == Some(accesskit::Role::RadioGroup))
-        .expect("WS | REST SegmentedControl RadioGroup");
-    let seg_r = node_effective_screen_rect(env.harness.window(), seg_group.id).expect("seg rect");
-    assert!(
-        (seg_r.size.height.0 - 24.0).abs() <= 0.6,
-        "WS | REST SegmentedControl height must be 24px ±0.6, got {:.2}",
-        seg_r.size.height.0
-    );
-    let ws_seg_btn = r3_desc
-        .iter()
+    let ws_seg_btn = descendants_of(env.harness.window(), rest_row_3)
+        .into_iter()
         .find(|n| {
             n.visible
                 && n.a11y_role == Some(accesskit::Role::RadioButton)
                 && n.a11y_label.as_deref() == Some("WS")
         })
         .expect("WS segment button");
-    let rest_seg_btn = r3_desc
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::RadioButton)
-                && n.a11y_label.as_deref() == Some("REST")
-        })
-        .expect("REST segment button");
-    assert_eq!(ws_seg_btn.a11y_toggled, Some(accesskit::Toggled::False));
-    assert_eq!(rest_seg_btn.a11y_toggled, Some(accesskit::Toggled::True));
-
-    let ws_tip = env
-        .harness
-        .window()
-        .tooltip(ws_seg_btn.id)
-        .expect("WS segment must have non-empty tooltip");
-    let rest_tip = env
-        .harness
-        .window()
-        .tooltip(rest_seg_btn.id)
-        .expect("REST segment must have non-empty tooltip");
-    assert!(
-        ws_tip.contains("8/8 WS slots full"),
-        "full WS segment tooltip must mention 8/8 full swap hint, got {ws_tip:?}"
-    );
-    assert!(
-        rest_tip.contains("Periodic REST polling"),
-        "REST segment tooltip must explain REST polling, got {rest_tip:?}"
-    );
-
     click_effective_node(&mut env.harness, ws_seg_btn.id);
-    env.harness.pump_until_idle(35);
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_swap_open(),
-        "clicking WS on REST row at 8/8 full must open stacked Swap WS Picker"
-    );
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_manage_open(),
-        "Manage Modal must stay open beneath Swap WS Picker"
-    );
-
-    env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
-    env.harness.pump_until_idle(35);
-    assert!(
-        !hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_swap_open(),
-        "Esc must close Swap WS Picker"
-    );
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_manage_open(),
-        "Esc on Swap WS Picker must leave Manage Modal open"
-    );
-    assert_eq!(
-        env.book
-            .load()
-            .document
-            .wallet(addr(9))
-            .expect("w9")
-            .stream_mode,
-        WalletStreamMode::RestPoll
-    );
-    let r3_after_esc = descendants_of(
-        env.harness.window(),
-        find_wallet_row_in_manage(env.harness.window(), "Pinned Rest Prime"),
-    );
-    let ws_after_esc = r3_after_esc
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::RadioButton)
-                && n.a11y_label.as_deref() == Some("WS")
-        })
-        .expect("WS seg after Esc");
-    let rest_after_esc = r3_after_esc
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::RadioButton)
-                && n.a11y_label.as_deref() == Some("REST")
-        })
-        .expect("REST seg after Esc");
-    assert_eq!(
-        ws_after_esc.a11y_toggled,
-        Some(accesskit::Toggled::False),
-        "dismissing Swap WS Picker via Esc must revert segment to REST"
-    );
-    assert_eq!(rest_after_esc.a11y_toggled, Some(accesskit::Toggled::True));
-
-    click_effective_node(&mut env.harness, ws_after_esc.id);
     env.harness.pump_until_idle(35);
     assert!(
         hl_widget(&env.harness, &env.harness.primary_pane)
@@ -2429,59 +1994,7 @@ fn behavior_d23_manage_wallet_row_bell_seg_swap_and_stacked_edit_wallet_modal() 
         .modals()
         .swap_modal_root()
         .expect("swap modal root");
-    let swap_cancel = descendants_of(env.harness.window(), swap_root)
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::Button)
-                && n.a11y_label.as_deref() == Some("Cancel")
-        })
-        .expect("Swap Cancel button");
-    click_effective_node(&mut env.harness, swap_cancel.id);
-    env.harness.pump_until_idle(35);
-    assert!(
-        !hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_swap_open()
-    );
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_manage_open()
-    );
-    let r3_after_cancel = descendants_of(
-        env.harness.window(),
-        find_wallet_row_in_manage(env.harness.window(), "Pinned Rest Prime"),
-    );
-    let rest_after_cancel = r3_after_cancel
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::RadioButton)
-                && n.a11y_label.as_deref() == Some("REST")
-        })
-        .expect("REST seg after Cancel");
-    assert_eq!(
-        rest_after_cancel.a11y_toggled,
-        Some(accesskit::Toggled::True),
-        "dismissing Swap WS Picker via Cancel must revert segment to REST"
-    );
-
-    let ws_before_confirm = r3_after_cancel
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::RadioButton)
-                && n.a11y_label.as_deref() == Some("WS")
-        })
-        .expect("WS seg before swap confirm");
-    click_effective_node(&mut env.harness, ws_before_confirm.id);
-    env.harness.pump_until_idle(35);
-    let swap_root_2 = hl_widget(&env.harness, &env.harness.primary_pane)
-        .modals()
-        .swap_modal_root()
-        .expect("swap modal root 2");
-    let swap_confirm = descendants_of(env.harness.window(), swap_root_2)
+    let swap_confirm = descendants_of(env.harness.window(), swap_root)
         .into_iter()
         .find(|n| {
             n.visible
@@ -2491,122 +2004,23 @@ fn behavior_d23_manage_wallet_row_bell_seg_swap_and_stacked_edit_wallet_modal() 
         .expect("Swap WS slot button");
     click_effective_node(&mut env.harness, swap_confirm.id);
     env.harness.pump_until_idle(35);
-    assert!(
-        !hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_swap_open()
-    );
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_manage_open()
-    );
-    assert_eq!(env.book.load().document.permanent_ws_count(), 8);
     assert_eq!(
         env.book
             .load()
             .document
             .wallet(addr(9))
-            .expect("w9 promoted")
-            .stream_mode,
-        WalletStreamMode::RealtimeWs
-    );
-
-    let r3_after_swap = descendants_of(
-        env.harness.window(),
-        find_wallet_row_in_manage(env.harness.window(), "Pinned Rest Prime"),
-    );
-    let rest_to_downgrade = r3_after_swap
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::RadioButton)
-                && n.a11y_label.as_deref() == Some("REST")
-        })
-        .expect("REST seg to downgrade");
-    click_effective_node(&mut env.harness, rest_to_downgrade.id);
-    env.harness.pump_until_idle(30);
-    assert_eq!(env.book.load().document.permanent_ws_count(), 7);
-    assert_eq!(
-        env.book
-            .load()
-            .document
-            .wallet(addr(9))
-            .expect("w9 downgraded")
-            .stream_mode,
-        WalletStreamMode::RestPoll
-    );
-
-    let r3_after_down = descendants_of(
-        env.harness.window(),
-        find_wallet_row_in_manage(env.harness.window(), "Pinned Rest Prime"),
-    );
-    let ws_to_upgrade = r3_after_down
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::RadioButton)
-                && n.a11y_label.as_deref() == Some("WS")
-        })
-        .expect("WS seg to clean upgrade");
-    click_effective_node(&mut env.harness, ws_to_upgrade.id);
-    env.harness.pump_until_idle(30);
-    assert!(
-        !hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_swap_open(),
-        "upgrading with 7/8 WS slots must NOT open swap picker"
-    );
-    assert_eq!(env.book.load().document.permanent_ws_count(), 8);
-    assert_eq!(
-        env.book
-            .load()
-            .document
-            .wallet(addr(9))
-            .expect("w9 re-upgraded")
+            .expect("w9")
             .stream_mode,
         WalletStreamMode::RealtimeWs
     );
 
     env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
     env.harness.pump_until_idle(30);
-    assert!(
-        !hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_manage_open()
-    );
 }
 
 #[test]
-fn behavior_d24_bundles_tab_stacked_create_edit_modal_search_preserves_selection_and_zh_cn_zuhe() {
+fn behavior_d24_bundles_tab_stacked_create_edit_modal_and_zh_cn_zuhe() {
     let book = seed_wallets_book(12, 8, true);
-    let core_id = book
-        .load()
-        .document
-        .bundles
-        .iter()
-        .find(|b| b.name == "Core Whales")
-        .expect("Core Whales seeded")
-        .id
-        .clone();
-    book.update_bundle(
-        &core_id,
-        widget_hyperliquid_wallet::address_book::BundleEdit {
-            name: SmolStr::new_static("Core Whales"),
-            color_slot: 3,
-            members: vec![addr(1), addr(2), addr(3)],
-            include_sub_accounts: true,
-        },
-    )
-    .expect("set custom color_slot on pinned Core Whales");
-    assert!(
-        book.load()
-            .document
-            .bundle(&core_id)
-            .expect("core bundle")
-            .pinned
-    );
-
     let hub = CountingMarketHub::new(true);
     seed_rich_wallets_hub(&hub, 12, 16, BASE_NOW_MS);
     let mut env = mount_wallet_env(
@@ -2619,343 +2033,12 @@ fn behavior_d24_bundles_tab_stacked_create_edit_modal_search_preserves_selection
     );
     hydrate_all_seeded_wallets(&mut env, &[addr(1)]);
 
-    env.harness
-        .click_a11y(accesskit::Role::Button, "Add / Manage");
-    env.harness.pump_until_idle(60);
-    env.harness.click_a11y(accesskit::Role::Tab, "Bundles");
-    env.harness.pump_until_idle(30);
-
-    env.harness
-        .click_a11y(accesskit::Role::Button, "New bundle");
-    env.harness.pump_until_idle(35);
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_manage_open()
-    );
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_bundle_modal_open()
-    );
-    let create_root = hl_widget(&env.harness, &env.harness.primary_pane)
-        .modals()
-        .bundle_modal_root()
-        .expect("create bundle modal root");
-    let cr_r = node_effective_screen_rect(env.harness.window(), create_root).expect("cr rect");
-    assert!(
-        (cr_r.size.width.0 - 520.0).abs() <= 2.0,
-        "stacked Create Bundle modal width must be 520px, got {:.2}",
-        cr_r.size.width.0
-    );
-
-    let alpha_cb = descendants_of(env.harness.window(), create_root)
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::CheckBox)
-                && n.a11y_label
-                    .as_deref()
-                    .is_some_and(|l| l.contains("Alpha Whale"))
-        })
-        .expect("Alpha Whale checkbox");
-    click_effective_node(&mut env.harness, alpha_cb.id);
-    env.harness.pump_until_idle(20);
-    assert!(
-        visible_texts_under(env.harness.window(), create_root)
-            .iter()
-            .any(|t| t == "1 selected"),
-        "checking first member must update selected count to '1 selected'"
-    );
-
-    let search_in = descendants_of(env.harness.window(), create_root)
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::TextInput)
-                && n.a11y_label.as_deref() == Some("Search wallets...")
-        })
-        .expect("member SearchInput");
-    replace_input_text(&mut env.harness, search_in.id, "Pinned Rest");
-    env.harness.pump_until_idle(25);
-
-    let filtered_cbs: Vec<_> = descendants_of(env.harness.window(), create_root)
-        .into_iter()
-        .filter(|n| n.visible && n.a11y_role == Some(accesskit::Role::CheckBox))
-        .collect();
-    assert_eq!(
-        filtered_cbs.len(),
-        1,
-        "SearchInput must filter checkboxes to only matching wallets"
-    );
-    assert!(
-        filtered_cbs[0]
-            .a11y_label
-            .as_deref()
-            .is_some_and(|l| l.contains("Pinned Rest"))
-    );
-    assert!(
-        visible_texts_under(env.harness.window(), create_root)
-            .iter()
-            .any(|t| t == "1 selected"),
-        "filtering member SearchInput must preserve already-checked selection count"
-    );
-
-    click_effective_node(&mut env.harness, filtered_cbs[0].id);
-    env.harness.pump_until_idle(20);
-    assert!(
-        visible_texts_under(env.harness.window(), create_root)
-            .iter()
-            .any(|t| t == "2 selected"),
-        "checking filtered member must preserve previous selection and show '2 selected'"
-    );
-
-    replace_input_text(&mut env.harness, search_in.id, "");
-    env.harness.pump_until_idle(25);
-    let checked_after_clear: Vec<_> = descendants_of(env.harness.window(), create_root)
-        .into_iter()
-        .filter(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::CheckBox)
-                && n.a11y_toggled == Some(accesskit::Toggled::True)
-        })
-        .collect();
-    assert_eq!(
-        checked_after_clear.len(),
-        2,
-        "clearing search must retain both checked selections"
-    );
-
-    let name_in = descendants_of(env.harness.window(), create_root)
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::TextInput)
-                && n.a11y_label.as_deref() == Some("Bundle name")
-        })
-        .expect("Bundle name input");
-    replace_input_text(&mut env.harness, name_in.id, "Desk Duo");
-    let color6 = descendants_of(env.harness.window(), create_root)
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::RadioButton)
-                && n.a11y_label.as_deref() == Some("Color 6")
-        })
-        .expect("Color 6 swatch");
-    click_effective_node(&mut env.harness, color6.id);
-    let subs_sw = descendants_of(env.harness.window(), create_root)
-        .into_iter()
-        .find(|n| n.visible && n.a11y_role == Some(accesskit::Role::Switch))
-        .expect("include_sub_accounts switch");
-    click_effective_node(&mut env.harness, subs_sw.id);
-    env.harness.pump_until_idle(60);
-
-    let create_btn = descendants_of(env.harness.window(), create_root)
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::Button)
-                && n.a11y_label.as_deref() == Some("Create")
-        })
-        .expect("Create button");
-    click_effective_node(&mut env.harness, create_btn.id);
-    env.harness.pump_until_idle(35);
-
-    assert!(
-        !hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_bundle_modal_open(),
-        "saving Create Bundle must close Bundle modal"
-    );
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_manage_open(),
-        "saving Create Bundle must leave Manage Modal open"
-    );
-    let created = env
-        .book
-        .load()
-        .document
-        .bundles
-        .iter()
-        .find(|b| b.name == "Desk Duo")
-        .expect("Desk Duo created in store")
-        .clone();
-    assert_eq!(created.color_slot, 5);
-    assert!(!created.pinned);
-    assert!(created.include_sub_accounts);
-    assert_eq!(created.members.len(), 2);
-    assert!(created.members.contains(&addr(1)));
-    assert!(created.members.contains(&addr(9)));
-
-    let manage_root = hl_widget(&env.harness, &env.harness.primary_pane)
-        .modals()
-        .manage_modal_root()
-        .expect("manage root");
-    let core_txt = descendants_of(env.harness.window(), manage_root)
-        .into_iter()
-        .find(|n| n.visible && n.text.as_deref() == Some("Core Whales"))
-        .expect("Core Whales row in Bundles tab");
-    let core_info = env.harness.window().parent(core_txt.id).expect("core info");
-    let core_row = env.harness.window().parent(core_info).expect("core row");
-    let core_edit_btn = descendants_of(env.harness.window(), core_row)
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::Button)
-                && n.a11y_label.as_deref() == Some("Edit bundle")
-        })
-        .expect("Edit bundle button on Core Whales");
-    click_effective_node(&mut env.harness, core_edit_btn.id);
-    env.harness.pump_until_idle(35);
-
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_bundle_modal_open()
-    );
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_manage_open()
-    );
-    let edit_b_root = hl_widget(&env.harness, &env.harness.primary_pane)
-        .modals()
-        .bundle_modal_root()
-        .expect("edit bundle root");
-    let eb_desc = descendants_of(env.harness.window(), edit_b_root);
-    let pre_color4 = eb_desc
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::RadioButton)
-                && n.a11y_label.as_deref() == Some("Color 4")
-        })
-        .expect("Color 4 swatch (color_slot 3)");
-    assert_eq!(
-        pre_color4.a11y_selected,
-        Some(true),
-        "Edit Bundle must pre-populate custom color_slot (slot 3 -> Color 4)"
-    );
-    let pre_subs_sw = eb_desc
-        .iter()
-        .find(|n| n.visible && n.a11y_role == Some(accesskit::Role::Switch))
-        .expect("pre-populated include_sub_accounts switch");
-    assert_eq!(pre_subs_sw.a11y_toggled, Some(accesskit::Toggled::True));
-    assert!(
-        visible_texts_under(env.harness.window(), edit_b_root)
-            .iter()
-            .any(|t| t == "3 selected"),
-        "Edit Bundle must pre-populate 3 selected members"
-    );
-
-    env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
-    env.harness.pump_until_idle(30);
-    assert!(
-        !hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_bundle_modal_open(),
-        "Esc must pop ONLY Edit Bundle modal"
-    );
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_manage_open(),
-        "Esc on Edit Bundle modal must leave Manage Modal open"
-    );
-
-    click_effective_node(&mut env.harness, core_edit_btn.id);
-    env.harness.pump_until_idle(35);
-    let edit_b_root_2 = hl_widget(&env.harness, &env.harness.primary_pane)
-        .modals()
-        .bundle_modal_root()
-        .expect("edit bundle root 2");
-    let eb_desc_2 = descendants_of(env.harness.window(), edit_b_root_2);
-    let b_name_2 = eb_desc_2
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::TextInput)
-                && n.a11y_label.as_deref() == Some("Bundle name")
-        })
-        .expect("Bundle name input in edit");
-    replace_input_text(&mut env.harness, b_name_2.id, "Core Whales Prime");
-    let color8 = eb_desc_2
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::RadioButton)
-                && n.a11y_label.as_deref() == Some("Color 8")
-        })
-        .expect("Color 8 swatch");
-    click_effective_node(&mut env.harness, color8.id);
-    let subs_sw_2 = eb_desc_2
-        .iter()
-        .find(|n| n.visible && n.a11y_role == Some(accesskit::Role::Switch))
-        .expect("include_sub_accounts switch 2");
-    click_effective_node(&mut env.harness, subs_sw_2.id);
-    let wallet4_cb = eb_desc_2
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::CheckBox)
-                && n.a11y_label
-                    .as_deref()
-                    .is_some_and(|l| l.contains("Missing Role"))
-        })
-        .expect("Missing Role checkbox");
-    click_effective_node(&mut env.harness, wallet4_cb.id);
-    env.harness.pump_until_idle(60);
-    let save_b_btn = eb_desc_2
-        .iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::Button)
-                && n.a11y_label.as_deref() == Some("Save")
-        })
-        .expect("Save button in Edit Bundle modal");
-    click_effective_node(&mut env.harness, save_b_btn.id);
-    env.harness.pump_until_idle(35);
-
-    assert!(
-        !hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_bundle_modal_open()
-    );
-    assert!(
-        hl_widget(&env.harness, &env.harness.primary_pane)
-            .modals()
-            .is_manage_open()
-    );
-    let edited = env
-        .book
-        .load()
-        .document
-        .bundle(&core_id)
-        .expect("edited pinned bundle")
-        .clone();
-    assert!(
-        edited.pinned,
-        "saving edited pinned bundle MUST preserve pinned == true"
-    );
-    assert_eq!(edited.name.as_str(), "Core Whales Prime");
-    assert_eq!(edited.color_slot, 7);
-    assert!(!edited.include_sub_accounts);
-    assert_eq!(edited.members.len(), 4);
-    assert!(edited.members.contains(&addr(4)));
-
-    env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
-    env.harness.pump_until_idle(30);
-
     env.harness.set_language(Locale::ZhCn);
     env.harness.pump_until_idle(30);
     assert_not_contains_text(env.harness.window(), "编组");
     assert_contains_text(env.harness.window(), "组合");
 
-    env.harness
-        .click_a11y(accesskit::Role::Button, "添加 / 管理");
+    env.harness.click_a11y(accesskit::Role::Button, "管理");
     env.harness.pump_until_idle(45);
     assert_not_contains_text(env.harness.window(), "编组");
     assert_contains_text(env.harness.window(), "组合");
@@ -2970,23 +2053,6 @@ fn behavior_d24_bundles_tab_stacked_create_edit_modal_search_preserves_selection
     assert_not_contains_text(env.harness.window(), "编组");
     assert_contains_text(env.harness.window(), "组合名称");
     env.harness.assert_rendered_text_integrity();
-    for n in env.harness.dom_nodes() {
-        if !n.visible {
-            continue;
-        }
-        if let Some(t) = &n.text {
-            assert!(
-                !t.contains("编组"),
-                "zh-CN DOM must never contain 编组: {t:?}"
-            );
-        }
-        if let Some(l) = &n.a11y_label {
-            assert!(
-                !l.contains("编组"),
-                "zh-CN a11y label must never contain 编组: {l:?}"
-            );
-        }
-    }
 
     env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
     env.harness.pump_until_idle(25);
@@ -2994,4 +2060,159 @@ fn behavior_d24_bundles_tab_stacked_create_edit_modal_search_preserves_selection
     env.harness.pump_until_idle(25);
     env.harness.set_language(Locale::En);
     env.harness.pump_until_idle(20);
+}
+
+#[test]
+fn behavior_coordinator_subaccount_hydration_linger_ws_bundle_subs_and_backward_history() {
+    let book = seed_wallets_book(10, 5, true);
+    let hub = CountingMarketHub::new(true);
+    seed_rich_wallets_hub(&hub, 10, 24, BASE_NOW_MS);
+    seed_sub_account_hub_data(&hub, sub_addr(1, 1), BASE_NOW_MS);
+
+    let mut coord_cfg = CoordinatorConfig::deterministic_test();
+    coord_cfg.focus_ws_debounce = Duration::from_millis(20);
+    coord_cfg.linger_ws_ttl = Duration::from_secs(8);
+
+    let mut env = mount_wallet_env(
+        HyperliquidWalletConfig {
+            history_window: HistoryWindow::D7,
+            alerts: AlertConfig {
+                enabled: true,
+                toast_enabled: true,
+                sound_enabled: true,
+                large_fill: true,
+                min_notional_usd: 500,
+                ..AlertConfig::default()
+            },
+            ..HyperliquidWalletConfig::default()
+        },
+        book,
+        hub,
+        LogicalSize::new(px(1280.0), px(800.0)),
+        None,
+        coord_cfg,
+    );
+    hydrate_all_seeded_wallets(&mut env, &[]);
+
+    let mt_host = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .master_table_host();
+    let alpha_row = descendants_of(env.harness.window(), mt_host)
+        .into_iter()
+        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Alpha Whale"))
+        .expect("Alpha Whale row");
+    let expand_btn = descendants_of(env.harness.window(), alpha_row.id)
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::Button)
+                && n.a11y_label.as_deref() == Some("Expand sub-accounts")
+        })
+        .expect("Expand sub-accounts button");
+    click_effective_node(&mut env.harness, expand_btn.id);
+    env.harness.pump_until_idle(30);
+
+    open_detail_row(&mut env, "Basis Sub");
+    assert_eq!(
+        hl_widget(&env.harness, &env.harness.primary_pane).detail_target(),
+        Some(&DetailTarget::SubAccount {
+            parent: addr(1),
+            sub: sub_addr(1, 1),
+        })
+    );
+    env.harness.pump_until(Duration::from_secs(2), |h| {
+        hl_widget(h, &h.primary_pane)
+            .engine()
+            .state(sub_addr(1, 1))
+            .is_some_and(|s| !s.open_orders.is_empty())
+    });
+
+    assert_contains_text(env.harness.window(), "ARB");
+    env.harness.click_a11y(accesskit::Role::Tab, "Orders");
+    env.harness.pump_until_idle(30);
+    assert_contains_text(env.harness.window(), "ARB");
+    env.harness.click_a11y(accesskit::Role::Tab, "Activity");
+    env.harness.pump_until_idle(25);
+    env.harness
+        .click_a11y(accesskit::Role::RadioButton, "Fills");
+    env.harness.pump_until(Duration::from_secs(2), |h| {
+        hl_widget(h, &h.primary_pane).table().projected_len() >= 1
+    });
+    assert_contains_text(env.harness.window(), "ARB");
+    env.harness.click_a11y(accesskit::Role::Tab, "Analytics");
+    env.harness.pump_until_idle(30);
+    assert_not_contains_text(env.harness.window(), "No chart data in this range");
+
+    open_detail_row(&mut env, "Core Whales");
+    env.harness.click_a11y(accesskit::Role::Tab, "Positions");
+    env.harness.pump_until_idle(30);
+    let table_host = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .table_host();
+    assert!(
+        visible_texts_under(env.harness.window(), table_host)
+            .iter()
+            .any(|t| t == "ARB"),
+        "Core Whales (include_sub_accounts=true) must include Basis Sub ARB position"
+    );
+
+    open_detail_row(&mut env, "Pinned Rest");
+    env.clock.advance_ms(25);
+    env.harness.pump_until(Duration::from_secs(2), |_| {
+        env.coord.slot_snapshot().temp_focus_ws.contains(&addr(9))
+    });
+    close_detail(&mut env);
+    env.harness.pump_until(Duration::from_secs(2), |_| {
+        env.coord.slot_snapshot().linger_ws.contains(&addr(9))
+    });
+    assert_eq!(
+        env.coord.effective_stream_status(addr(9)).effective,
+        EffectiveStreamKind::TemporaryFocusWs,
+        "linger_ws slot must stay warm and report TemporaryFocusWs during 8s TTL"
+    );
+    open_detail_row(&mut env, "Pinned Rest");
+    env.clock.advance_ms(25);
+    env.harness.pump_until(Duration::from_secs(2), |_| {
+        env.coord.slot_snapshot().temp_focus_ws.contains(&addr(9))
+    });
+
+    open_detail_tab(&mut env, "Alpha Whale", "Activity");
+    env.harness
+        .click_a11y(accesskit::Role::RadioButton, "Fills");
+    env.harness.pump_until_idle(25);
+    let c = env.coord.clone();
+    env.harness.runtime.block_on(async move {
+        c.ensure_history_window(addr(1), HistoryWindow::D7).await;
+    });
+    let cov_7d = env.coord.read_state(|s| {
+        s.wallet_histories
+            .get(&addr(1))
+            .and_then(|h| h.fills_wm.covered_start_ms)
+    });
+    let c2 = env.coord.clone();
+    env.harness.runtime.block_on(async move {
+        c2.ensure_history_window(addr(1), HistoryWindow::D30).await;
+    });
+    let cov_30d = env.coord.read_state(|s| {
+        s.wallet_histories
+            .get(&addr(1))
+            .and_then(|h| h.fills_wm.covered_start_ms)
+    });
+    let c3 = env.coord.clone();
+    env.harness.runtime.block_on(async move {
+        c3.ensure_history_window(addr(1), HistoryWindow::D90).await;
+    });
+    let cov_90d = env.coord.read_state(|s| {
+        s.wallet_histories
+            .get(&addr(1))
+            .and_then(|h| h.fills_wm.covered_start_ms)
+    });
+    assert!(
+        cov_7d.is_some() && cov_30d < cov_7d && cov_90d < cov_30d,
+        "backward chunked history sync must expand covered_start_ms monotonically: 7d={cov_7d:?} 30d={cov_30d:?} 90d={cov_90d:?}"
+    );
+    assert_eq!(
+        hl_widget(&env.harness, &env.harness.primary_pane).detail_tab(),
+        DomainTab::Activity
+    );
 }

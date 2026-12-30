@@ -1,5 +1,6 @@
 pub mod button;
 pub mod card;
+pub mod card_grid;
 pub mod chip;
 pub mod color_swatch;
 pub mod feedback;
@@ -35,6 +36,8 @@ pub mod virtual_list;
 
 #[cfg(test)]
 mod button_tests;
+#[cfg(test)]
+mod card_grid_tests;
 #[cfg(test)]
 mod card_tests;
 #[cfg(test)]

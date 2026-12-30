@@ -59,7 +59,7 @@ use crate::{
     },
     coordinator::WsSlotAllocationSnapshot,
     engine::{WalletEngine, ascii_contains_ignore_case},
-    format::{PrivacyMask, format_short_address},
+    format::{format_compact_usd, format_short_address},
     model::WalletStreamStatus,
     view::{
         actions::{ActionSink, ViewAction, bump_counter, push_action},
@@ -925,7 +925,7 @@ impl ModalsHost {
             }
         }
 
-        let sorted_wallets = book.sorted_wallets_for_sidebar();
+        let sorted_wallets = book.ordered_wallets();
         let show_empty = sorted_wallets.is_empty();
         if m.empty_shown != show_empty {
             m.empty_shown = show_empty;
@@ -959,8 +959,8 @@ impl ModalsHost {
             ws_full: ws_used >= MAX_REALTIME_WS_SLOTS,
             locale: lang.current(),
             lang,
-            pin_tip_on: tr.text("widget.hyperliquid_wallet.sidebar.unpin"),
-            pin_tip_off: tr.text("widget.hyperliquid_wallet.sidebar.pin"),
+            pin_tip_on: tr.text("widget.hyperliquid_wallet.context.unpin_wallet"),
+            pin_tip_off: tr.text("widget.hyperliquid_wallet.context.pin_wallet"),
             bell_tip_on: tr.text("widget.hyperliquid_wallet.manage.bell_enabled_tip"),
             bell_tip_off: tr.text("widget.hyperliquid_wallet.manage.bell_disabled_tip"),
             ws_tip_normal: tr.text("widget.hyperliquid_wallet.manage.ws_segment_tip"),
@@ -993,7 +993,7 @@ impl ModalsHost {
         if self.draft.active_tab == 1 {
             let mut bfp: u64 = 14_695_981_039_346_656_037 ^ (lang.current() as u64);
             bfp = bfp.wrapping_mul(1_099_511_628_211) ^ (book.bundles.len() as u64);
-            for b in book.sorted_bundles_for_sidebar() {
+            for b in book.ordered_bundles() {
                 bfp = hash_str(bfp, b.id.as_str());
                 bfp = hash_str(bfp, b.name.as_str());
                 bfp = bfp.wrapping_mul(1_099_511_628_211)
@@ -1415,7 +1415,7 @@ impl ModalsHost {
                 LayoutStyle::default(),
             );
         } else {
-            for w in book.sorted_wallets_for_sidebar() {
+            for w in book.ordered_wallets() {
                 let checked = self.draft.bundle_members.contains(&w.address);
                 let addr = w.address;
                 let short_addr = format_short_address(addr);
@@ -1628,7 +1628,6 @@ impl ModalsHost {
         upgrade_addr: EvmAddress,
         book: &AddressBookDocument,
         engine: &WalletEngine,
-        privacy: bool,
         lang: &LanguageState,
     ) {
         if let Some(prev) = self.swap_modal.take() {
@@ -1668,7 +1667,6 @@ impl ModalsHost {
             LayoutStyle::default(),
         );
 
-        let mask = PrivacyMask::new(privacy);
         for w in book
             .wallets
             .iter()
@@ -1701,14 +1699,14 @@ impl ModalsHost {
                 LayoutStyle::default(),
             );
             let nav = engine
-                .state(w.address)
-                .map_or(0.0, |s| s.metrics.total_equity);
+                .account_metrics(w.address)
+                .map_or(0.0, |m| m.total_equity);
             ctx.mount_text(
                 info_col,
                 format_smolstr!(
                     "{} · {}",
                     format_short_address(w.address),
-                    mask.compact_usd(nav)
+                    format_compact_usd(nav)
                 ),
                 TextRole::Meta,
                 p.text_muted,
@@ -2103,6 +2101,12 @@ impl ModalsHost {
 
     pub fn on_alerts_dismissed(&mut self) {
         self.alerts_popover = None;
+    }
+
+    pub fn dismiss_alerts_popover(&mut self, window: &mut Window) {
+        if let Some(pop) = self.alerts_popover.take() {
+            pop.handle.dismiss(window);
+        }
     }
 
     pub fn on_theme_or_locale(
@@ -2527,7 +2531,7 @@ fn rebuild_bundles_body(
     );
     let meta_ts = single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start);
 
-    for b in book.sorted_bundles_for_sidebar() {
+    for b in book.ordered_bundles() {
         let row = ctx.mount_box(
             parent,
             LayoutStyle::default()
@@ -2568,9 +2572,9 @@ fn rebuild_bundles_body(
         let a_p = Rc::clone(actions);
         let d_p = dispatcher.clone();
         let pin_lbl = if b.pinned {
-            tr.text("widget.hyperliquid_wallet.sidebar.unpin")
+            tr.text("widget.hyperliquid_wallet.context.unpin_wallet")
         } else {
-            tr.text("widget.hyperliquid_wallet.sidebar.pin")
+            tr.text("widget.hyperliquid_wallet.context.pin_wallet")
         };
         Button::icon(
             if b.pinned {
@@ -2609,12 +2613,12 @@ fn rebuild_bundles_body(
         let cnt = b.members.len();
         let cnt_txt = if cnt == 1 {
             tr.format(
-                "widget.hyperliquid_wallet.sidebar.wallets_count_one",
+                "widget.hyperliquid_wallet.overview.wallets_count_one",
                 &[("count", &cnt)],
             )
         } else {
             tr.format(
-                "widget.hyperliquid_wallet.sidebar.wallets_count",
+                "widget.hyperliquid_wallet.overview.wallets_count",
                 &[("count", &cnt)],
             )
         };

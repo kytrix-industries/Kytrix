@@ -1,3 +1,4 @@
+use ahash::AHashMap;
 use data_core::address::EvmAddress;
 use i18n::translate::Translate;
 use market_model::{
@@ -16,17 +17,14 @@ use ui::controls::feedback::BadgeTone;
 use crate::{
     address_book::AddressBookDocument,
     analytics::LiquidationSeverity,
-    config::{
-        ActiveScope, ActivitySubTab, DomainTab, DustFilter, OrdersSubTab, PositionsSubTab,
-        TableKind,
-    },
-    engine::{OverviewWalletRow, ProjectionScratch, SortKey, WalletEngine},
+    config::{ActivitySubTab, DomainTab, DustFilter, OrdersSubTab, PositionsSubTab, TableKind},
+    engine::{ProjectionScratch, SortKey, WalletEngine},
     format::{
-        DASH_PLACEHOLDER, PrivacyMask, export_csv, format_bps_rate, format_cross_day_timestamp,
+        DASH_PLACEHOLDER, format_bps_rate, format_compact_usd, format_cross_day_timestamp,
         format_lock_remaining, format_pct, format_price_with_tick, format_qty_with_step,
-        format_short_address, format_short_tx, format_signed_pct,
+        format_short_address, format_short_tx, format_signed_compact_usd, format_signed_pct,
     },
-    model::{ActivityCategory, ActivityEvent, dec_to_f64},
+    model::{ActivityCategory, ActivityEvent, DetailTarget, WalletHistoryState, dec_to_f64},
     view::table::{
         CellTone, MAX_HOVER_FIELDS, MAX_TABLE_COLS, StakingSummaryData, TableColDef, TableRowData,
     },
@@ -39,7 +37,7 @@ pub fn active_table_kind(
     act_sub: ActivitySubTab,
 ) -> Option<TableKind> {
     match tab {
-        DomainTab::Overview | DomainTab::Analytics => None,
+        DomainTab::Analytics => None,
         DomainTab::Positions => Some(match pos_sub {
             PositionsSubTab::Perps => TableKind::Perps,
             PositionsSubTab::Spot => TableKind::Spot,
@@ -52,7 +50,8 @@ pub fn active_table_kind(
             OrdersSubTab::HistoricalOrders => TableKind::HistoricalOrders,
         }),
         DomainTab::Activity => Some(match act_sub {
-            ActivitySubTab::LiveFeed | ActivitySubTab::Fills => TableKind::Fills,
+            ActivitySubTab::LiveFeed => TableKind::LiveFeed,
+            ActivitySubTab::Fills => TableKind::Fills,
             ActivitySubTab::Funding => TableKind::Funding,
             ActivitySubTab::Ledger => TableKind::Ledger,
         }),
@@ -455,49 +454,49 @@ pub fn table_columns(
         },
         DomainTab::Activity => match act_sub {
             ActivitySubTab::LiveFeed => vec![
-                col(
+                col_unsortable(
                     "widget.hyperliquid_wallet.activity.time",
                     136.0,
                     false,
                     true,
                     true,
                 ),
-                col(
+                col_unsortable(
                     "widget.hyperliquid_wallet.activity.wallet",
                     96.0,
                     false,
                     true,
                     false,
                 ),
-                col(
+                col_unsortable(
                     "widget.hyperliquid_wallet.activity.coin",
                     92.0,
                     false,
                     true,
                     false,
                 ),
-                col(
+                col_unsortable(
                     "widget.hyperliquid_wallet.activity.direction",
                     104.0,
                     false,
                     false,
                     false,
                 ),
-                col(
+                col_unsortable(
                     "widget.hyperliquid_wallet.activity.price",
                     86.0,
                     true,
                     false,
                     true,
                 ),
-                col(
+                col_unsortable(
                     "widget.hyperliquid_wallet.activity.notional",
                     94.0,
                     true,
                     true,
                     true,
                 ),
-                col(
+                col_unsortable(
                     "widget.hyperliquid_wallet.activity.closed_pnl",
                     92.0,
                     true,
@@ -666,36 +665,56 @@ pub fn table_columns(
                 ),
             ],
         },
-        DomainTab::Overview | DomainTab::Analytics => Vec::new(),
+        DomainTab::Analytics => Vec::new(),
     }
 }
 
+pub struct BuildTableRowsInput<'a> {
+    pub tab: DomainTab,
+    pub pos_sub: PositionsSubTab,
+    pub ord_sub: OrdersSubTab,
+    pub act_sub: ActivitySubTab,
+    pub target: &'a DetailTarget,
+    pub book: &'a AddressBookDocument,
+    pub engine: &'a WalletEngine,
+    pub histories: &'a AHashMap<EvmAddress, WalletHistoryState>,
+    pub activity_ring: &'a [ActivityEvent],
+    pub dex_filter: Option<&'a str>,
+    pub dust: DustFilter,
+    pub feed_category: u8,
+    pub now_ms: i64,
+    pub tz: UtcOffset,
+    pub tr: &'a Translate,
+}
+
 pub fn build_table_rows(
-    tab: DomainTab,
-    pos_sub: PositionsSubTab,
-    ord_sub: OrdersSubTab,
-    act_sub: ActivitySubTab,
-    scope: &ActiveScope,
-    book: &AddressBookDocument,
-    engine: &WalletEngine,
-    activity_ring: &[ActivityEvent],
-    dex_filter: Option<&str>,
-    dust: DustFilter,
-    feed_category: u8,
-    privacy: bool,
-    now_ms: i64,
-    tz: UtcOffset,
-    tr: &Translate,
+    input: BuildTableRowsInput<'_>,
     scratch: &mut ProjectionScratch,
 ) -> (Vec<TableRowData>, StakingSummaryData, &'static str) {
-    let mask = PrivacyMask::new(privacy);
-    let multi_wallet = !scope.is_single_wallet();
+    let BuildTableRowsInput {
+        tab,
+        pos_sub,
+        ord_sub,
+        act_sub,
+        target,
+        book,
+        engine,
+        histories,
+        activity_ring,
+        dex_filter,
+        dust,
+        feed_category,
+        now_ms,
+        tz,
+        tr,
+    } = input;
+    let multi_wallet = !target.is_single_account();
     let mut staking = StakingSummaryData::default();
 
     match tab {
         DomainTab::Positions => match pos_sub {
             PositionsSubTab::Perps => {
-                let raw = engine.collect_perp_rows(scope, book, dex_filter);
+                let raw = engine.collect_perp_rows(target, book, dex_filter);
                 let rows = raw
                     .into_iter()
                     .map(|r| {
@@ -729,7 +748,7 @@ pub fn build_table_rows(
                         let last_col = if multi_wallet {
                             r.wallet_label.clone()
                         } else {
-                            mask.signed_compact_usd(r.carry_24h_usd)
+                            format_signed_compact_usd(r.carry_24h_usd)
                         };
                         let last_tone = if multi_wallet {
                             CellTone::Muted
@@ -738,11 +757,11 @@ pub fn build_table_rows(
                         };
                         let mut cells = empty_cells();
                         cells[0] = r.coin.clone();
-                        cells[1] = mask.qty(r.size, None);
-                        cells[2] = mask.compact_usd(r.notional_usd);
+                        cells[1] = format_qty_with_step(r.size, None);
+                        cells[2] = format_compact_usd(r.notional_usd);
                         cells[3] = entry_str.clone();
                         cells[4] = mark_str;
-                        cells[5] = mask.signed_compact_usd(r.upnl_usd);
+                        cells[5] = format_signed_compact_usd(r.upnl_usd);
                         cells[6] = format_signed_pct(r.roe_pct);
                         cells[7] = liq_dist_str.clone();
                         cells[8] = last_col;
@@ -784,11 +803,11 @@ pub fn build_table_rows(
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.positions.funding_cum"),
-                                mask.signed_compact_usd(r.cum_funding_usd),
+                                format_signed_compact_usd(r.cum_funding_usd),
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.positions.funding_carry"),
-                                mask.signed_compact_usd(r.carry_24h_usd),
+                                format_signed_compact_usd(r.carry_24h_usd),
                             ),
                         ];
 
@@ -807,9 +826,9 @@ pub fn build_table_rows(
                             narrow_secondary: format_smolstr!(
                                 "{} · {}",
                                 r.wallet_label,
-                                mask.compact_usd(r.notional_usd)
+                                format_compact_usd(r.notional_usd)
                             ),
-                            narrow_right_top: mask.signed_compact_usd(r.upnl_usd),
+                            narrow_right_top: format_signed_compact_usd(r.upnl_usd),
                             narrow_right_bot: format_smolstr!(
                                 "{} · {}",
                                 format_signed_pct(r.roe_pct),
@@ -829,7 +848,7 @@ pub fn build_table_rows(
                 )
             }
             PositionsSubTab::Spot => {
-                let raw = engine.collect_spot_rows(scope, book, dust);
+                let raw = engine.collect_spot_rows(target, book, dust);
                 let rows = raw
                     .into_iter()
                     .map(|r| {
@@ -839,12 +858,12 @@ pub fn build_table_rows(
                             .map_or_else(dash, |p| format_price_with_tick(p, None));
                         let mut cells = empty_cells();
                         cells[0] = r.asset.clone();
-                        cells[1] = mask.qty(r.total, None);
-                        cells[2] = mask.qty(r.available, None);
+                        cells[1] = format_qty_with_step(r.total, None);
+                        cells[2] = format_qty_with_step(r.available, None);
                         cells[3] = avg_str.clone();
                         cells[4] = format_price_with_tick(r.price_usd, None);
-                        cells[5] = mask.compact_usd(r.usd_value);
-                        cells[6] = mask.signed_compact_usd(r.upnl_usd);
+                        cells[5] = format_compact_usd(r.usd_value);
+                        cells[6] = format_signed_compact_usd(r.upnl_usd);
                         cells[7] = r.wallet_label.clone();
 
                         let mut tones = default_tones();
@@ -869,11 +888,11 @@ pub fn build_table_rows(
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.positions.total"),
-                                mask.qty(r.total, None),
+                                format_qty_with_step(r.total, None),
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.positions.hold"),
-                                mask.qty(r.hold, None),
+                                format_qty_with_step(r.hold, None),
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.positions.avg_cost"),
@@ -881,7 +900,7 @@ pub fn build_table_rows(
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.positions.usd_value"),
-                                mask.compact_usd(r.usd_value),
+                                format_compact_usd(r.usd_value),
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.positions.roe"),
@@ -912,10 +931,10 @@ pub fn build_table_rows(
                             narrow_secondary: format_smolstr!(
                                 "{} · {}",
                                 r.wallet_label,
-                                mask.qty(r.total, None)
+                                format_qty_with_step(r.total, None)
                             ),
-                            narrow_right_top: mask.compact_usd(r.usd_value),
-                            narrow_right_bot: mask.signed_compact_usd(r.upnl_usd),
+                            narrow_right_top: format_compact_usd(r.usd_value),
+                            narrow_right_bot: format_signed_compact_usd(r.upnl_usd),
                             narrow_right_tone: CellTone::Primary,
                             hover_title: r.asset,
                             hover_fields,
@@ -926,7 +945,7 @@ pub fn build_table_rows(
                 (rows, staking, "widget.hyperliquid_wallet.empty.no_spot")
             }
             PositionsSubTab::VaultsAndStaking => {
-                let addrs = engine.resolve_scope_addresses(scope, book);
+                let addrs = engine.resolve_target_addresses(target, book);
                 let mut total_staked = 0.0f64;
                 let mut total_pending = 0.0f64;
                 let mut total_rewards = 0.0f64;
@@ -946,26 +965,23 @@ pub fn build_table_rows(
                 if total_staked > 0.0 || total_pending > 0.0 || deleg_count > 0 {
                     staking = StakingSummaryData {
                         visible: true,
-                        staked_hype: if privacy {
-                            SmolStr::new_static(crate::format::PRIVACY_MASK)
-                        } else {
-                            format_smolstr!("{} HYPE", format_qty_with_step(total_staked, None))
-                        },
-                        pending_unstake: if privacy {
-                            SmolStr::new_static(crate::format::PRIVACY_MASK)
-                        } else {
-                            format_smolstr!("{} HYPE", format_qty_with_step(total_pending, None))
-                        },
+                        staked_hype: format_smolstr!(
+                            "{} HYPE",
+                            format_qty_with_step(total_staked, None)
+                        ),
+                        pending_unstake: format_smolstr!(
+                            "{} HYPE",
+                            format_qty_with_step(total_pending, None)
+                        ),
                         delegations_count: format_smolstr!("{deleg_count}"),
-                        rewards_usd: if privacy {
-                            SmolStr::new_static(crate::format::PRIVACY_MASK)
-                        } else {
-                            format_smolstr!("{} HYPE", format_qty_with_step(total_rewards, None))
-                        },
+                        rewards_usd: format_smolstr!(
+                            "{} HYPE",
+                            format_qty_with_step(total_rewards, None)
+                        ),
                     };
                 }
 
-                let raw = engine.collect_vault_rows(scope, book);
+                let raw = engine.collect_vault_rows(target, book);
                 let rows = raw
                     .into_iter()
                     .map(|r| {
@@ -974,7 +990,7 @@ pub fn build_table_rows(
                         let leader_str = r.leader.map_or_else(dash, format_short_address);
                         let mut cells = empty_cells();
                         cells[0] = r.vault_name.clone();
-                        cells[1] = mask.compact_usd(r.equity_usd);
+                        cells[1] = format_compact_usd(r.equity_usd);
                         cells[2] = apr_str.clone();
                         cells[3] = unlock_str.clone();
                         cells[4] = leader_str.clone();
@@ -998,7 +1014,7 @@ pub fn build_table_rows(
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.positions.usd_value"),
-                                mask.compact_usd(r.equity_usd),
+                                format_compact_usd(r.equity_usd),
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.positions.vault_apr"),
@@ -1028,7 +1044,7 @@ pub fn build_table_rows(
                             badge_tone: BadgeTone::Neutral,
                             narrow_primary: r.vault_name.clone(),
                             narrow_secondary: r.wallet_label.clone(),
-                            narrow_right_top: mask.compact_usd(r.equity_usd),
+                            narrow_right_top: format_compact_usd(r.equity_usd),
                             narrow_right_bot: r.apr_pct.map_or_else(dash, format_signed_pct),
                             narrow_right_tone: CellTone::Primary,
                             hover_title: r.vault_name,
@@ -1044,16 +1060,16 @@ pub fn build_table_rows(
                 )
             }
             PositionsSubTab::BorrowLend => {
-                let raw = engine.collect_borrow_lend_rows(scope, book);
+                let raw = engine.collect_borrow_lend_rows(target, book);
                 let rows = raw
                     .into_iter()
                     .map(|r| {
                         let net = r.supply_usd - r.borrow_usd;
                         let mut cells = empty_cells();
                         cells[0] = r.asset.clone();
-                        cells[1] = mask.compact_usd(r.supply_usd);
-                        cells[2] = mask.compact_usd(r.borrow_usd);
-                        cells[3] = mask.signed_compact_usd(net);
+                        cells[1] = format_compact_usd(r.supply_usd);
+                        cells[2] = format_compact_usd(r.borrow_usd);
+                        cells[3] = format_signed_compact_usd(net);
                         cells[4] = r.wallet_label.clone();
 
                         let mut tones = default_tones();
@@ -1079,11 +1095,11 @@ pub fn build_table_rows(
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.positions.collateral"),
-                                mask.compact_usd(r.supply_usd),
+                                format_compact_usd(r.supply_usd),
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.positions.borrowed"),
-                                mask.compact_usd(r.borrow_usd),
+                                format_compact_usd(r.borrow_usd),
                             ),
                             (SmolStr::default(), SmolStr::default()),
                             (SmolStr::default(), SmolStr::default()),
@@ -1111,8 +1127,8 @@ pub fn build_table_rows(
                             badge_tone: BadgeTone::Neutral,
                             narrow_primary: r.asset.clone(),
                             narrow_secondary: r.wallet_label.clone(),
-                            narrow_right_top: mask.compact_usd(r.supply_usd),
-                            narrow_right_bot: mask.compact_usd(r.borrow_usd),
+                            narrow_right_top: format_compact_usd(r.supply_usd),
+                            narrow_right_bot: format_compact_usd(r.borrow_usd),
                             narrow_right_tone: CellTone::Primary,
                             hover_title: r.asset,
                             hover_fields,
@@ -1129,7 +1145,7 @@ pub fn build_table_rows(
         },
         DomainTab::Orders => match ord_sub {
             OrdersSubTab::OpenOrders => {
-                let raw = engine.collect_open_order_rows(scope, book);
+                let raw = engine.collect_open_order_rows(target, book);
                 let rows = raw
                     .into_iter()
                     .map(|r| {
@@ -1145,7 +1161,7 @@ pub fn build_table_rows(
                         cells[1] = kind_txt.clone();
                         cells[2] = px_str.clone();
                         cells[3] = dist_str.clone();
-                        cells[4] = mask.qty(r.size, None);
+                        cells[4] = format_qty_with_step(r.size, None);
                         cells[5] = format_pct(r.filled_pct);
                         cells[6] = tif_str.clone();
                         cells[7] = time_str.clone();
@@ -1197,7 +1213,7 @@ pub fn build_table_rows(
                             narrow_primary: r.coin.clone(),
                             narrow_secondary: format_smolstr!("{} · {}", kind_txt, r.wallet_label),
                             narrow_right_top: format_price_with_tick(r.price, None),
-                            narrow_right_bot: mask.qty(r.size, None),
+                            narrow_right_bot: format_qty_with_step(r.size, None),
                             narrow_right_tone: CellTone::Primary,
                             hover_title: format_smolstr!("{} #{}", r.coin, r.order_id),
                             hover_fields,
@@ -1208,7 +1224,7 @@ pub fn build_table_rows(
                 (rows, staking, "widget.hyperliquid_wallet.empty.no_orders")
             }
             OrdersSubTab::Twap => {
-                let raw = engine.collect_twap_rows(scope, book);
+                let raw = engine.collect_twap_rows(target, book);
                 let rows = raw
                     .into_iter()
                     .map(|r| {
@@ -1221,9 +1237,9 @@ pub fn build_table_rows(
                         let mut cells = empty_cells();
                         cells[0] = r.coin.clone();
                         cells[1] = status_txt.clone();
-                        cells[2] = mask.qty(r.size, None);
+                        cells[2] = format_qty_with_step(r.size, None);
                         cells[3] = format_pct(r.progress_pct);
-                        cells[4] = mask.qty(remaining, None);
+                        cells[4] = format_qty_with_step(remaining, None);
                         cells[5] = eta_str.clone();
                         cells[6] = time_str.clone();
                         cells[7] = r.wallet_label.clone();
@@ -1261,7 +1277,7 @@ pub fn build_table_rows(
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.orders.twap_remaining"),
-                                mask.qty(remaining, None),
+                                format_qty_with_step(remaining, None),
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.orders.twap_eta"),
@@ -1287,7 +1303,7 @@ pub fn build_table_rows(
                                 r.wallet_label,
                                 format_pct(r.progress_pct)
                             ),
-                            narrow_right_top: mask.qty(r.size, None),
+                            narrow_right_top: format_qty_with_step(r.size, None),
                             narrow_right_bot: format_cross_day_timestamp(r.timestamp, tz),
                             narrow_right_tone: CellTone::Primary,
                             hover_title: format_smolstr!("TWAP {}", r.coin),
@@ -1299,7 +1315,7 @@ pub fn build_table_rows(
                 (rows, staking, "widget.hyperliquid_wallet.empty.no_twap")
             }
             OrdersSubTab::HistoricalOrders => {
-                let raw = engine.collect_historical_order_rows(scope, book);
+                let raw = engine.collect_historical_order_rows(target, book, histories);
                 let rows = raw
                     .into_iter()
                     .map(|r| {
@@ -1313,7 +1329,7 @@ pub fn build_table_rows(
                         cells[1] = r.coin.clone();
                         cells[2] = kind_txt;
                         cells[3] = px_str.clone();
-                        cells[4] = mask.qty(r.size, None);
+                        cells[4] = format_qty_with_step(r.size, None);
                         cells[5] = r.status.clone();
                         cells[6] = r.wallet_label.clone();
 
@@ -1340,7 +1356,7 @@ pub fn build_table_rows(
                             (tr.text("widget.hyperliquid_wallet.orders.price"), px_str),
                             (
                                 tr.text("widget.hyperliquid_wallet.orders.size"),
-                                mask.qty(r.size, None),
+                                format_qty_with_step(r.size, None),
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.orders.status"),
@@ -1383,11 +1399,10 @@ pub fn build_table_rows(
                 let rows = build_live_feed_rows_from_events(
                     activity_ring,
                     LiveFeedProjectionCtx {
-                        scope,
+                        target,
                         book,
                         engine,
                         feed_category,
-                        privacy,
                         tz,
                         tr,
                     },
@@ -1396,7 +1411,7 @@ pub fn build_table_rows(
                 (rows, staking, "widget.hyperliquid_wallet.empty.no_activity")
             }
             ActivitySubTab::Fills => {
-                let raw = engine.collect_fill_rows(scope, book);
+                let raw = engine.collect_fill_rows(target, book, histories);
                 let rows = raw
                     .into_iter()
                     .map(|r| {
@@ -1417,10 +1432,10 @@ pub fn build_table_rows(
                         cells[1] = r.coin.clone();
                         cells[2] = dir_str.clone();
                         cells[3] = px_str.clone();
-                        cells[4] = mask.qty(r.size, None);
-                        cells[5] = mask.compact_usd(r.notional_usd);
-                        cells[6] = mask.signed_compact_usd(r.closed_pnl_usd);
-                        cells[7] = mask.compact_usd(r.fee_usd);
+                        cells[4] = format_qty_with_step(r.size, None);
+                        cells[5] = format_compact_usd(r.notional_usd);
+                        cells[6] = format_signed_compact_usd(r.closed_pnl_usd);
+                        cells[7] = format_compact_usd(r.fee_usd);
                         cells[8] = r.wallet_label.clone();
 
                         let mut tones = default_tones();
@@ -1451,15 +1466,15 @@ pub fn build_table_rows(
                             (tr.text("widget.hyperliquid_wallet.activity.price"), px_str),
                             (
                                 tr.text("widget.hyperliquid_wallet.activity.notional"),
-                                mask.compact_usd(r.notional_usd),
+                                format_compact_usd(r.notional_usd),
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.activity.closed_pnl"),
-                                mask.signed_compact_usd(r.closed_pnl_usd),
+                                format_signed_compact_usd(r.closed_pnl_usd),
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.activity.fee"),
-                                mask.compact_usd(r.fee_usd),
+                                format_compact_usd(r.fee_usd),
                             ),
                         ];
 
@@ -1476,8 +1491,8 @@ pub fn build_table_rows(
                             badge_tone,
                             narrow_primary: r.coin.clone(),
                             narrow_secondary: format_smolstr!("{} · {}", r.wallet_label, time_str),
-                            narrow_right_top: mask.compact_usd(r.notional_usd),
-                            narrow_right_bot: mask.signed_compact_usd(r.closed_pnl_usd),
+                            narrow_right_top: format_compact_usd(r.notional_usd),
+                            narrow_right_bot: format_signed_compact_usd(r.closed_pnl_usd),
                             narrow_right_tone: p_tone,
                             hover_title: r.coin,
                             hover_fields,
@@ -1488,7 +1503,7 @@ pub fn build_table_rows(
                 (rows, staking, "widget.hyperliquid_wallet.empty.no_fills")
             }
             ActivitySubTab::Funding => {
-                let raw = engine.collect_funding_rows(scope, book);
+                let raw = engine.collect_funding_rows(target, book, histories);
                 let rows = raw
                     .into_iter()
                     .map(|r| {
@@ -1499,9 +1514,9 @@ pub fn build_table_rows(
                         let mut cells = empty_cells();
                         cells[0] = time_str.clone();
                         cells[1] = r.coin.clone();
-                        cells[2] = mask.signed_compact_usd(r.usdc);
+                        cells[2] = format_signed_compact_usd(r.usdc);
                         cells[3] = rate_str.clone();
-                        cells[4] = mask.qty(r.position_size, None);
+                        cells[4] = format_qty_with_step(r.position_size, None);
                         cells[5] = r.wallet_label.clone();
 
                         let mut tones = default_tones();
@@ -1524,7 +1539,7 @@ pub fn build_table_rows(
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.activity.funding_payment"),
-                                mask.signed_compact_usd(r.usdc),
+                                format_signed_compact_usd(r.usdc),
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.activity.funding_rate"),
@@ -1532,7 +1547,7 @@ pub fn build_table_rows(
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.activity.size"),
-                                mask.qty(r.position_size, None),
+                                format_qty_with_step(r.position_size, None),
                             ),
                             (
                                 tr.text("widget.hyperliquid_wallet.activity.time"),
@@ -1554,7 +1569,7 @@ pub fn build_table_rows(
                             badge_tone: BadgeTone::Neutral,
                             narrow_primary: r.coin.clone(),
                             narrow_secondary: format_smolstr!("{} · {}", r.wallet_label, time_str),
-                            narrow_right_top: mask.signed_compact_usd(r.usdc),
+                            narrow_right_top: format_signed_compact_usd(r.usdc),
                             narrow_right_bot: format_bps_rate(r.funding_rate_hr),
                             narrow_right_tone: p_tone,
                             hover_title: r.coin,
@@ -1566,7 +1581,7 @@ pub fn build_table_rows(
                 (rows, staking, "widget.hyperliquid_wallet.empty.no_funding")
             }
             ActivitySubTab::Ledger => {
-                let raw = engine.collect_ledger_rows(scope, book);
+                let raw = engine.collect_ledger_rows(target, book, histories);
                 let rows = raw
                     .into_iter()
                     .map(|r| {
@@ -1576,8 +1591,10 @@ pub fn build_table_rows(
                             .asset
                             .clone()
                             .unwrap_or_else(|| SmolStr::new_static("USDC"));
-                        let amt_str = r.amount.map_or_else(dash, |a| mask.qty(a, None));
-                        let usd_str = r.usd_value.map_or_else(dash, |u| mask.compact_usd(u));
+                        let amt_str = r
+                            .amount
+                            .map_or_else(dash, |a| format_qty_with_step(a, None));
+                        let usd_str = r.usd_value.map_or_else(dash, format_compact_usd);
                         let hash_str_val = r.hash.map_or_else(dash, format_short_tx);
                         let (dir_badge, dir_tone) = match r.transfer_direction {
                             Some(HyperliquidTransferDirection::Incoming) => (
@@ -1666,48 +1683,8 @@ pub fn build_table_rows(
                 (rows, staking, "widget.hyperliquid_wallet.empty.no_ledger")
             }
         },
-        DomainTab::Overview | DomainTab::Analytics => (Vec::new(), staking, ""),
+        DomainTab::Analytics => (Vec::new(), staking, ""),
     }
-}
-
-pub fn export_overview_csv(rows: &[OverviewWalletRow], privacy: bool, tr: &Translate) -> String {
-    let mask = PrivacyMask::new(privacy);
-    let h_wallet = tr.text("widget.hyperliquid_wallet.overview.col_wallet");
-    let h_eq = tr.text("widget.hyperliquid_wallet.overview.col_equity");
-    let h_upnl = tr.text("widget.hyperliquid_wallet.overview.col_upnl");
-    let h_margin = tr.text("widget.hyperliquid_wallet.overview.col_margin_risk");
-    let h_pos = tr.text("widget.hyperliquid_wallet.overview.col_positions");
-    let h_carry = tr.text("widget.hyperliquid_wallet.positions.funding_carry");
-    let headers = [
-        h_wallet.as_str(),
-        h_eq.as_str(),
-        h_upnl.as_str(),
-        h_margin.as_str(),
-        h_pos.as_str(),
-        h_carry.as_str(),
-    ];
-    let csv_rows: Vec<Vec<SmolStr>> = rows
-        .iter()
-        .map(|r| {
-            vec![
-                r.display_name.clone(),
-                mask.usd(r.metrics.total_equity),
-                mask.signed_usd(r.metrics.total_upnl),
-                format_pct(r.metrics.margin_usage_pct),
-                format_smolstr!("{}", r.metrics.position_count),
-                mask.signed_usd(r.metrics.carry_24h_usd),
-            ]
-        })
-        .collect();
-    export_csv(&headers, &csv_rows)
-}
-
-pub fn export_table_csv(cols: &[TableColDef], rows: &[&TableRowData], tr: &Translate) -> String {
-    let header_strs: Vec<SmolStr> = cols.iter().map(|c| tr.text(c.label_key)).collect();
-    let headers: Vec<&str> = header_strs.iter().map(SmolStr::as_str).collect();
-    let count = cols.len().min(MAX_TABLE_COLS);
-    let csv_rows: Vec<Vec<SmolStr>> = rows.iter().map(|r| r.cells[..count].to_vec()).collect();
-    export_csv(&headers, &csv_rows)
 }
 
 fn col(
@@ -1723,6 +1700,23 @@ fn col(
         right_aligned,
         show_medium,
         sortable: true,
+        is_numeric,
+    }
+}
+
+fn col_unsortable(
+    label_key: &'static str,
+    min_w: f32,
+    right_aligned: bool,
+    show_medium: bool,
+    is_numeric: bool,
+) -> TableColDef {
+    TableColDef {
+        label_key,
+        min_w,
+        right_aligned,
+        show_medium,
+        sortable: false,
         is_numeric,
     }
 }
@@ -1875,11 +1869,10 @@ pub fn empty_hover_fields() -> [(SmolStr, SmolStr); MAX_HOVER_FIELDS] {
 }
 
 pub struct LiveFeedProjectionCtx<'a> {
-    pub scope: &'a ActiveScope,
+    pub target: &'a DetailTarget,
     pub book: &'a AddressBookDocument,
     pub engine: &'a WalletEngine,
     pub feed_category: u8,
-    pub privacy: bool,
     pub tz: UtcOffset,
     pub tr: &'a Translate,
 }
@@ -1890,11 +1883,10 @@ pub fn build_live_feed_rows_from_events(
     scratch: &mut ProjectionScratch,
 ) -> Vec<TableRowData> {
     let LiveFeedProjectionCtx {
-        scope,
+        target,
         book,
         engine,
         feed_category,
-        privacy,
         tz,
         tr,
     } = ctx;
@@ -1905,8 +1897,7 @@ pub fn build_live_feed_rows_from_events(
         4 => Some(ActivityCategory::Transfer),
         _ => None,
     };
-    let filtered = engine.filter_activity_events(events, scope, book, cat, 0.0, "", scratch);
-    let mask = PrivacyMask::new(privacy);
+    let filtered = engine.filter_activity_events(events, target, book, cat, 0.0, "", scratch);
     let h_wallet = tr.text("widget.hyperliquid_wallet.activity.wallet");
     let h_dir = tr.text("widget.hyperliquid_wallet.activity.direction");
     let h_price = tr.text("widget.hyperliquid_wallet.activity.price");
@@ -1970,11 +1961,11 @@ pub fn build_live_feed_rows_from_events(
             let px_str = ev
                 .price
                 .map_or_else(dash, |p| format_price_with_tick(p, None));
-            let notional_str = mask.compact_usd(ev.notional_usd);
+            let notional_str = format_compact_usd(ev.notional_usd);
             let pnl_str = ev
                 .closed_pnl
                 .filter(|v| v.abs() > 1e-6)
-                .map_or_else(dash, |v| mask.signed_compact_usd(v));
+                .map_or_else(dash, format_signed_compact_usd);
             let p_tone = ev.closed_pnl.map_or(CellTone::Muted, pnl_tone);
             let badge_tone = if ev.is_liquidation {
                 BadgeTone::Danger

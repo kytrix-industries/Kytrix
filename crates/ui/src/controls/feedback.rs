@@ -25,7 +25,7 @@ use crate::{
     },
     math::{LogicalEdges, LogicalPoint, LogicalPx, px},
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::{TextOverflow, TextWrap},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{IconSize, OverlaySurfaceRole, TextRole, Theme, clamp01},
     tree::{FocusPolicy, NodeId},
 };
@@ -67,6 +67,7 @@ fn badge_text_style(
     tabular: bool,
     mono: bool,
     truncate: bool,
+    centered: bool,
 ) -> crate::text::shaper::TextStyle {
     let mut ts = theme.text_style(
         if mono {
@@ -88,6 +89,9 @@ fn badge_text_style(
             .with_overflow(TextOverflow::Ellipsis)
             .with_max_lines(Some(1));
     }
+    if centered {
+        ts = ts.with_align(TextAlign::Center);
+    }
     ts
 }
 
@@ -100,6 +104,7 @@ pub struct BadgeHandle {
     tabular: bool,
     mono: bool,
     truncate: bool,
+    fixed_width: bool,
     tone: BadgeTone,
     fg: Color,
     bg: Color,
@@ -148,6 +153,13 @@ impl BadgeHandle {
             return;
         }
         let tip = (self.truncate && text_changed).then(|| next_text.clone());
+        let paint_only_text = self.fixed_width
+            && window.node_geometry(self.label_node).is_some_and(|g| {
+                let w = g.local_rect.size.width.0;
+                let h = g.local_rect.size.height.0;
+                w.is_finite() && h.is_finite() && w > 0.5 && h > 0.5
+            });
+        let centered = self.fixed_width && self.dot_node.is_none() && self.icon_node.is_none();
         if color_changed {
             self.tone = tone;
             self.fg = fg;
@@ -171,19 +183,28 @@ impl BadgeHandle {
                 fg,
                 self.tabular,
                 self.mono,
-                self.truncate,
+                self.truncate || self.fixed_width,
+                centered,
             ));
             if text_changed {
                 c.text = next_text;
                 c.version = c.version.wrapping_add(1);
-                window.set_text_content(self.label_node, c);
+                if paint_only_text {
+                    window.set_text_content_paint_only(self.label_node, c);
+                } else {
+                    window.set_text_content(self.label_node, c);
+                }
             } else {
                 window.set_text_content_paint_only(self.label_node, c);
             }
+        } else if paint_only_text {
+            let _ = window.set_text_paint_only(self.label_node, next_text);
         } else {
             let _ = window.set_text(self.label_node, next_text);
         }
-        if let Some(tip) = tip {
+        if let Some(tip) = tip
+            && window.tooltip(self.root).is_none()
+        {
             window.set_tooltip_when_truncated(self.root, self.label_node, Some(tip));
         }
     }
@@ -197,6 +218,8 @@ widget_struct! {
         tabular: bool = true,
         mono: bool = false,
         truncate: bool = false,
+        fixed_width: Option<LogicalPx> = None,
+        height: Option<LogicalPx> = None,
     }
     new(label: impl Into<SmolStr> => label: SmolStr = label.into())
     setters {
@@ -206,16 +229,30 @@ widget_struct! {
         const tabular: bool;
         const mono: bool;
         const truncate: bool;
+        const_some fixed_width: LogicalPx;
+        const_some height: LogicalPx;
     }
 }
 
 impl Badge {
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> BadgeHandle {
         let (fg, bg) = badge_colors(&ctx.theme, self.tone);
+        let h = self.height.unwrap_or(px(20.0));
+        let pad_x = if self.fixed_width.is_some() {
+            px(4.0)
+        } else {
+            px(6.0)
+        };
         let base_layout = row_c(ctx.theme.spacing.xs.0)
-            .height(px(20.0))
-            .padding(LogicalEdges::xy(px(6.0), px(0.0)));
-        let root_layout = if self.truncate {
+            .height(h)
+            .padding(LogicalEdges::xy(pad_x, px(0.0)));
+        let root_layout = if let Some(w) = self.fixed_width {
+            base_layout
+                .width(w)
+                .justify_center()
+                .flex_shrink(0.0)
+                .overflow_hidden()
+        } else if self.truncate {
             base_layout
                 .flex_shrink(1.0)
                 .min_width(px(0.0))
@@ -242,8 +279,18 @@ impl Badge {
             ctx.set_pointer_transparent(ic_node);
             (ic_node, ic)
         });
-        let ts = badge_text_style(&ctx.theme, fg, self.tabular, self.mono, self.truncate);
-        let label_node = if self.truncate {
+        let has_fixed_w = self.fixed_width.is_some();
+        let clip_text = self.truncate || has_fixed_w;
+        let centered = has_fixed_w && dot_node.is_none() && icon_node.is_none();
+        let ts = badge_text_style(&ctx.theme, fg, self.tabular, self.mono, clip_text, centered);
+        let label_node = if has_fixed_w {
+            ctx.mount_text_styled(
+                node,
+                self.label.clone(),
+                ts,
+                ls().flex_grow(1.0).flex_basis(px(0.0)).min_width(px(0.0)),
+            )
+        } else if self.truncate {
             ctx.mount_text_styled(
                 node,
                 self.label.clone(),
@@ -265,6 +312,7 @@ impl Badge {
             tabular: self.tabular,
             mono: self.mono,
             truncate: self.truncate,
+            fixed_width: has_fixed_w,
             tone: self.tone,
             fg,
             bg,

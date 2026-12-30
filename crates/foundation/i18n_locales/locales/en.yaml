@@ -1071,7 +1071,6 @@ widget:
       dir_spot_sell: Spot Sell
       direction: Direction
       fee: Fee
-      fills_truncated_10k: History capped at 10k fills
       filter_category: Event type
       filter_min_notional: Min USD
       filter_wallet: Wallet
@@ -1091,7 +1090,6 @@ widget:
       ledger_vault_withdraw: Vault withdraw
       ledger_withdraw: Withdraw
       notional: Notional
-      orders_truncated_2k: History capped at 2k orders
       price: Price
       roi_cashflow_notice: ROI reflects net cashflow transfers during the selected period
       size: Size
@@ -1149,6 +1147,8 @@ widget:
       hover_pnl: Cum. PnL
       long_exposure: Long
       long_pnl: Long PnL
+      ltv: LTV
+      margin_usage: Margin usage
       max_drawdown: Max drawdown
       mode_cum_pnl: Cum. PnL
       mode_equity: Equity
@@ -1175,7 +1175,6 @@ widget:
       downgrade_rest: Downgrade to REST poll
       edit_wallet: Edit wallet
       filter_coin: 'Filter by %{coin}'
-      merge_subaccounts: Merge main + sub-accounts
       open_explorer: Open wallet in Hyperliquid Explorer
       open_tx_explorer: Open Tx in Hyperliquid Explorer
       pin_wallet: Pin to top
@@ -1183,6 +1182,11 @@ widget:
       retry_wallet: Retry sync
       unpin_wallet: Unpin
       upgrade_ws: Upgrade to live WS
+    detail:
+      close_tooltip: Close wallet detail
+      empty_bundle_desc: Add member wallets to this bundle in Manage to view combined positions and analytics.
+      empty_bundle_title: Empty bundle
+      target_placeholder: Select target...
     empty:
       add_wallet_cta: Add wallet
       loading_history: Loading historical data...
@@ -1219,32 +1223,6 @@ widget:
       retry_failed_count_one: 'Retry %{count} failed wallet'
       retry_wallet: Retry
       wallet_limit_reached: 'Maximum of %{limit} monitored wallets reached'
-    kpi:
-      eff_leverage: Eff. leverage
-      fee_tier: Fee tier
-      funding_carry_24h: Est. 24h carry
-      funding_carry_hourly: Est. 1h carry
-      leverage_fmt: '%{value}x'
-      long_short_bias: Long / Short
-      ltv: LTV
-      margin_usage: Margin usage
-      mode_portfolio_margin: Portfolio Margin
-      mode_standard: Standard
-      mode_unified: Unified
-      perp_equity: Perp equity
-      perp_upnl: Perp uPnL
-      role_agent: Agent
-      role_missing: Unregistered
-      role_subaccount: Sub-account
-      role_user: User
-      role_vault: Vault
-      spot_equity: Spot equity
-      spot_upnl: Spot uPnL
-      staked_equity: Staked HYPE
-      total_equity: Total equity
-      total_upnl: Total uPnL
-      vault_equity: Vault equity
-      withdrawable: Withdrawable
     manage:
       add_btn: Add
       addr_placeholder: '0x...'
@@ -1336,25 +1314,38 @@ widget:
       type_tp: Take profit
       wallet: Wallet
     overview:
+      add_manage: Manage
       col_equity: Equity
       col_margin_risk: Margin risk
-      col_period_pnl: Period PnL
       col_positions: Positions
-      col_roi: ROI
       col_stream: Stream
       col_upnl: Total uPnL
-      col_volume: Volume
-      col_wallet: Wallet
-      compact_equity_curve: Equity curve
+      collapse_subs: Collapse sub-accounts
+      empty_search: No matching bundles or wallets
+      expand_subs: Expand sub-accounts
       open_detail: View detail
+      preview_eff_leverage: Eff. leverage
+      preview_members: Members
+      preview_perp_equity: Perp equity
+      preview_spot_equity: Spot equity
+      preview_withdrawable: Withdrawable
       risk_critical: Critical
       risk_elevated: Elevated
       risk_healthy: Healthy
+      search_placeholder: Search bundles or wallets...
+      section_bundles: Bundles
+      section_wallets: Wallets
+      sort_carry_24h: 24h carry
       sort_equity: Total equity
       sort_manual: Pinned / Manual
-      sort_period_pnl: Period PnL
+      sort_margin: Margin usage
+      sort_name: Name
+      sort_positions: Positions
       sort_upnl: Unrealized PnL
-      top_positions: Top positions
+      sub_accounts_count: '%{count} sub-accounts'
+      sub_accounts_count_one: '%{count} sub-account'
+      wallets_count: '%{count} wallets'
+      wallets_count_one: '%{count} wallet'
     positions:
       asset: Asset
       available: Available
@@ -1406,38 +1397,29 @@ widget:
       vault_name: Vault
       vaults_section: Vault Positions
       wallet: Wallet
-    sidebar:
-      add_manage: Add / Manage
-      all_wallets_placeholder: All wallets
-      click_again_all_hint: Click again to return to all wallets
-      collapse: Collapse sidebar
-      empty_search: No matching bundles or wallets
-      expand: Expand sidebar
-      merge_subaccounts: Merge sub-accounts
-      pin: Pin to top
-      search_placeholder: Search bundles or wallets...
-      section_bundles: Custom bundles
-      section_wallets: 'Watched wallets (%{count}/%{limit})'
-      subaccounts_count: '%{count} sub-accounts'
-      subaccounts_count_one: '%{count} sub-account'
-      unpin: Unpin
-      wallets_count: '%{count} wallets'
-      wallets_count_one: '%{count} wallet'
     stream:
       age_days: '%{value}d ago'
       age_hours: '%{value}h ago'
       age_just_now: Just now
       age_minutes: '%{value}m ago'
       age_seconds: '%{value}s ago'
-      badge_degraded: DEGRADED
-      badge_failed: ERROR
+      badge_degraded: DEG
+      badge_failed: ERR
       badge_reconnecting: SYNC
       badge_rest: REST
       badge_ws: WS
-      downgrade_rest: Switch to REST poll
+      meta_short_agent: AGT
+      meta_short_pm: PM
+      meta_short_sub: SUB
+      meta_short_uni: UNI
+      meta_short_vault: VLT
+      meta_tip_agent: API Agent
+      meta_tip_pm: Portfolio Margin
+      meta_tip_sub: Sub-account
+      meta_tip_uni: Unified Account
+      meta_tip_vault: Vault Account
       mode_rest: REST poll
       mode_ws: Live WS
-      quota_label: 'WS %{used}/%{max}'
       swap_confirm: Swap WS slot
       swap_description: 'All %{max} live WS slots are in use. Choose one permanent WS wallet to downgrade to REST poll in exchange for %{wallet}:'
       swap_slot_full_hint: 'WS slots full (%{used}/%{max}) — click to swap'
@@ -1449,32 +1431,25 @@ widget:
       tooltip_rest_focused: 'Fast REST focus poll (WS %{used}/%{max} full) · Updated %{age}'
       tooltip_ws_permanent: 'Permanent live WS stream (slot %{used}/%{max}) · Updated %{age}'
       tooltip_ws_temp_focus: 'Temporary focus WS borrow (slot %{used}/%{max}) · Updated %{age}'
-      upgrade_ws: Upgrade to live WS
     tabs:
-      activity: Activity & Flows
+      activity: Activity
       analytics: Analytics
-      orders: Orders & TWAP
-      overview: Overview
-      positions: Positions & Assets
+      orders: Orders
+      positions: Positions
     toolbar:
       alerts: Alerts
       clear_filters: Clear filters
-      csv_copied: CSV copied to clipboard
       dust_1: Hide under $1
       dust_10: Hide under $10
       dust_100: Hide under $100
       dust_label: Dust filter
       dust_off: Show all
-      export_csv: Copy CSV
       filter_all: All
       filter_all_dexes: All DEXes
       filter_all_tags: All tags
       filter_dex: DEX
       filter_tag: Tag
       more_actions: More options
-      privacy_hide: Hide balances (Privacy mode)
-      privacy_masked: '••••'
-      privacy_show: Show balances
       refresh: Refresh
       search_coin: Filter coin...
       sort_asc: Ascending

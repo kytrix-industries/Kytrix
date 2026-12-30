@@ -9,11 +9,28 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::controls::feedback::{ToastItem, ToastTone};
 
 use crate::{
+    address_book::AddressBookDocument,
     config::AlertConfig,
     format::{format_compact_usd, format_pct, format_price_with_tick, format_qty_with_step},
     model::{ActivityCategory, ActivityEvent, RowKey},
     sound::WalletSoundKind,
 };
+
+pub fn resolve_alerts_enabled(
+    book: &AddressBookDocument,
+    wallet: EvmAddress,
+    parent_lookup: impl Fn(EvmAddress) -> Option<EvmAddress>,
+) -> bool {
+    if let Some(entry) = book.wallet(wallet) {
+        return entry.alerts_enabled;
+    }
+    if let Some(parent) = parent_lookup(wallet)
+        && let Some(entry) = book.wallet(parent)
+    {
+        return entry.alerts_enabled;
+    }
+    false
+}
 
 pub const LIQ_RISK_RESET_HYSTERESIS_PCT: f64 = 2.0;
 const MAX_SEEN_KEYS: usize = 2_048;
@@ -85,7 +102,6 @@ impl WalletAlertEngine {
         wallet_label: &str,
         wallet_alerts_enabled: bool,
         cfg: &AlertConfig,
-        privacy: bool,
         is_snapshot_or_resync: bool,
         translate: &Translate,
     ) -> Option<AlertEmission> {
@@ -104,7 +120,7 @@ impl WalletAlertEngine {
                     }
                     let coin = event.coin.as_deref().unwrap_or("—");
                     let dir = direction_label(event.direction, translate);
-                    let notional = format_compact_usd(event.notional_usd, privacy);
+                    let notional = format_compact_usd(event.notional_usd);
                     let price = event.price.map_or_else(
                         || SmolStr::new_static("—"),
                         |p| format_price_with_tick(p, None),
@@ -132,7 +148,7 @@ impl WalletAlertEngine {
                 if cfg.position_flip && event.notional_usd >= min_notional {
                     let coin = event.coin.as_deref().unwrap_or("—");
                     let dir = direction_label(event.direction, translate);
-                    let notional = format_compact_usd(event.notional_usd, privacy);
+                    let notional = format_compact_usd(event.notional_usd);
                     let title = translate.format(
                         "widget.hyperliquid_wallet.alerts.toast_flip_title",
                         &[("wallet", &wallet_label), ("coin", &coin)],
@@ -156,7 +172,7 @@ impl WalletAlertEngine {
                 }
                 let coin = event.coin.as_deref().unwrap_or("—");
                 let dir = direction_label(event.direction, translate);
-                let notional = format_compact_usd(event.notional_usd, privacy);
+                let notional = format_compact_usd(event.notional_usd);
                 let price = event.price.map_or_else(
                     || SmolStr::new_static("—"),
                     |p| format_price_with_tick(p, None),
@@ -201,14 +217,10 @@ impl WalletAlertEngine {
                     }
                     None => SmolStr::new_static("—"),
                 };
-                let size = if privacy {
-                    SmolStr::new_static(crate::format::PRIVACY_MASK)
-                } else {
-                    event.size.map_or_else(
-                        || SmolStr::new_static("—"),
-                        |s| format_qty_with_step(s, None),
-                    )
-                };
+                let size = event.size.map_or_else(
+                    || SmolStr::new_static("—"),
+                    |s| format_qty_with_step(s, None),
+                );
                 let status = twap_status_label(status_kind, translate);
                 let title = translate.format(
                     "widget.hyperliquid_wallet.alerts.toast_twap_title",
@@ -236,15 +248,11 @@ impl WalletAlertEngine {
                 }
                 let kind = event.kind_label.as_str();
                 let asset = event.coin.as_deref().unwrap_or("USDC");
-                let amount = if privacy {
-                    SmolStr::new_static(crate::format::PRIVACY_MASK)
-                } else {
-                    event.size.map_or_else(
-                        || SmolStr::new_static("—"),
-                        |s| format_qty_with_step(s, None),
-                    )
-                };
-                let notional = format_compact_usd(event.notional_usd, privacy);
+                let amount = event.size.map_or_else(
+                    || SmolStr::new_static("—"),
+                    |s| format_qty_with_step(s, None),
+                );
+                let notional = format_compact_usd(event.notional_usd);
                 let title = translate.format(
                     "widget.hyperliquid_wallet.alerts.toast_transfer_title",
                     &[("wallet", &wallet_label), ("kind", &kind)],

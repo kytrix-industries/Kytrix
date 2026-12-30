@@ -15,14 +15,14 @@ use widget_hyperliquid_wallet::{
 };
 
 #[test]
-fn descriptor_exports_v3_publish_only_contract() {
+fn descriptor_exports_v4_publish_only_contract() {
     let desc = HyperliquidWalletWidget::DESCRIPTOR;
     assert_eq!(desc.id.as_str(), "kytrix.hyperliquid_wallet");
     assert_eq!(
         desc.config_schema_version,
         HYPERLIQUID_WALLET_SCHEMA_VERSION
     );
-    assert_eq!(desc.config_schema_version.get(), 3);
+    assert_eq!(desc.config_schema_version.get(), 4);
     assert_eq!(
         desc.instrument_role,
         InstrumentRole::PublishOnly(

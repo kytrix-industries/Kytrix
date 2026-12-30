@@ -1,9 +1,16 @@
-use ui::theme::{MarketColorScheme, TerminalPalette};
+use ui::{
+    context::UiContext,
+    controls::row_flash::RowFlashHandle,
+    headless::{HeadlessApp, HeadlessBackend},
+    math::{LogicalSize, ScaleFactor, px},
+    style::{LayoutStyle, VisualStyle},
+    theme::{MarketColorScheme, TerminalPalette, Theme, ThemeConfig},
+};
 
 use crate::{
     flash::{
         SlotFlashAction, TICK_FLASH_DURATION_S, TICK_FLASH_PEAK_OPACITY, TickFlashDirection,
-        TickFlashTracker,
+        TickFlashTracker, apply_row_flash_action,
     },
     model::RowKey,
 };
@@ -88,6 +95,56 @@ fn reconcile_slots_handles_fresh_keep_transfer_and_off() {
     );
     assert_eq!(actions, vec![SlotFlashAction::EnsureOff; 2]);
     assert!(tracker.is_empty());
+}
+
+#[test]
+fn apply_row_flash_action_drives_all_four_variants() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let win_id = app
+        .create_window(
+            "flash-test",
+            LogicalSize::new(px(320.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win_id");
+    let theme = Theme::from_config(ThemeConfig::default());
+    let win = app.window_mut(win_id).expect("win");
+    let root = win.root();
+    let mut ctx = UiContext::new(win, std::sync::Arc::clone(&theme));
+    let row = ctx.mount_box(
+        root,
+        LayoutStyle::default().width(px(200.0)).height(px(40.0)),
+        VisualStyle::default(),
+    );
+    let mut handle = RowFlashHandle::mount_overlay(&mut ctx, row, theme.palette.market_up);
+
+    apply_row_flash_action(
+        ctx.window,
+        &mut handle,
+        &theme,
+        SlotFlashAction::TriggerFresh {
+            direction: TickFlashDirection::Up,
+            peak_opacity: 0.22,
+            duration_s: 0.4,
+        },
+    );
+    apply_row_flash_action(
+        ctx.window,
+        &mut handle,
+        &theme,
+        SlotFlashAction::KeepRunning,
+    );
+    apply_row_flash_action(
+        ctx.window,
+        &mut handle,
+        &theme,
+        SlotFlashAction::TransferRemaining {
+            direction: TickFlashDirection::Down,
+            from_opacity: 0.12,
+            remaining_s: 0.2,
+        },
+    );
+    apply_row_flash_action(ctx.window, &mut handle, &theme, SlotFlashAction::EnsureOff);
 }
 
 #[test]

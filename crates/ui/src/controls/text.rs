@@ -272,6 +272,13 @@ impl RetainedTextHandle {
         self.last_dim_color = None;
     }
 
+    pub(crate) fn set_mode_and_role(&mut self, mode: RetainedTextMode, role: TextRole) {
+        self.mode = mode;
+        self.role = role;
+        self.last_sig = None;
+        self.last_dim_color = None;
+    }
+
     fn can_paint_only_text(&self, window: &Window, next: &str, metric_same: bool) -> bool {
         if !metric_same || !node_has_valid_box(window, self.node) {
             return false;

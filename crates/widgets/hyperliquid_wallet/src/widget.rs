@@ -1,6 +1,6 @@
-use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::Arc, time::Duration};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use bitflags::bitflags;
 use data_core::address::EvmAddress;
 use market_model::{
@@ -11,14 +11,14 @@ use market_model::{
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
+use tokio::task::AbortHandle;
 use ui::{
     controls::{
         feedback::{AlertTone, ToastItem, ToastTone},
         icon::IconName,
         menu::{ContextMenu, MenuEntry, MenuItem},
-        tabs::TabBarHandle,
     },
-    math::LogicalPoint,
+    math::{LogicalPoint, LogicalSize},
     tree::NodeId,
 };
 use widget::{
@@ -30,38 +30,44 @@ use widget::{
 
 use crate::{
     address_book::{
-        AddressBookError, AddressBookWakerGuard, BundleDraft, BundleEdit, BundleId,
-        COLOR_SLOT_COUNT, HyperliquidAddressBookStore, WalletDraft, WalletEdit, WalletStreamMode,
-        parse_single_evm_address, parse_tags_csv,
+        AddressBookDocument, AddressBookError, AddressBookWakerGuard, BundleDraft, BundleEdit,
+        BundleId, COLOR_SLOT_COUNT, HyperliquidAddressBookStore, ReorderPlacement, WalletDraft,
+        WalletEdit, WalletStreamMode, parse_single_evm_address, parse_tags_csv,
     },
-    alerts::{AlertWatermarkState, WalletAlertEngine},
+    alerts::{AlertWatermarkState, WalletAlertEngine, resolve_alerts_enabled},
     analytics::{
         ExposureRiskSummary, PortfolioAnalyticsOutput, compute_exposure_risk,
         compute_portfolio_analytics,
     },
     clock::{SystemWalletClock, WalletClock},
     config::{
-        ActiveScope, ActivitySubTab, DomainTab, HYPERLIQUID_WALLET_SCHEMA_VERSION,
-        HyperliquidWalletConfig, OrdersSubTab, PositionsSubTab, SortDirection, SortSpec, TableKind,
+        ActivitySubTab, AnalyticsSeriesMode, DomainTab, HYPERLIQUID_WALLET_SCHEMA_VERSION,
+        HyperliquidWalletConfig, OrdersSubTab, OverviewViewMode, PositionsSubTab, SortDirection,
+        SortSpec, TableKind,
     },
     coordinator::{
         CoordinatorConfig, CoordinatorGenerations, CoordinatorSources, CoordinatorWakerGuard,
         HyperliquidWalletCoordinator, PaneInterest, PaneLease, WsSlotAllocationSnapshot,
     },
-    engine::{OverviewWalletRow, PerpPositionRow, ProjectionScratch, WalletEngine},
+    engine::{
+        MasterCategory, MasterProjection, MasterProjectionQuery, ProjectionScratch, WalletEngine,
+    },
     format::{explorer_address_url, explorer_tx_url, format_short_address},
-    model::{ACTIVITY_RING_CAP, ActivityEvent, WalletAccountState},
+    model::{ACTIVITY_RING_CAP, ActivityEvent, DetailTarget, WalletAccountState},
     sound::{HYPERLIQUID_WALLET_SOUND_CUES, WalletSoundThrottle, play_wallet_sound},
     view::{
         actions::{ActionSink, ViewAction, bump_counter, push_action},
-        analytics::{AnalyticsSyncInput, AnalyticsView},
+        analytics::{AnalyticsSyncInput, AnalyticsView, BundleComparisonRow},
+        left_list::{LeftListSyncInput, LeftListView},
+        master_cards::{MasterCardsSyncInput, MasterCardsView},
+        master_table::{MasterTableSyncInput, MasterTableView},
         modals::{ModalsHost, PendingDeleteTarget},
-        overview::{OverviewSyncInput, OverviewView},
+        preview_card::{PREVIEW_HOVER_DWELL_S, PreviewCardView},
         projections::{
-            LiveFeedProjectionCtx, active_table_kind, build_live_feed_rows_from_events,
-            build_table_rows, export_overview_csv, export_table_csv, table_columns,
+            BuildTableRowsInput, LiveFeedProjectionCtx, active_table_kind,
+            build_live_feed_rows_from_events, build_table_rows, table_columns,
         },
-        shell::{ScopeComboTarget, ShellDom, ShellSyncInput},
+        shell::{ShellDom, ShellSyncInput},
         table::TableView,
     },
     viewport::{ViewportLayout, ViewportState},
@@ -73,42 +79,37 @@ bitflags! {
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct DirtyFlags: u32 {
         const SHELL_CHROME = 1 << 0;
-        const SIDEBAR_LIST = 1 << 1;
-        const SIDEBAR_VALUES = 1 << 2;
-        const TOOLBAR_STATE = 1 << 3;
-        const KPI_STRIP = 1 << 4;
+        const MASTER_PROJECTION = 1 << 1;
+        const LEFT_LIST = 1 << 2;
+        const DETAIL_CHROME = 1 << 3;
+        const TOOLBAR_STATE = 1 << 4;
         const TABLE_PROJECTION = 1 << 5;
         const TABLE_LAYOUT = 1 << 6;
         const TABLE_VIEWPORT = 1 << 7;
         const TABLE_VALUES = 1 << 8;
-        const OVERVIEW_POOL = 1 << 9;
-        const CHART1_BASE = 1 << 10;
-        const CHART2_RISK = 1 << 11;
-        const CHART3_BASE = 1 << 12;
-        const CHART4_BASE = 1 << 13;
-        const MODAL_SYNC = 1 << 14;
-        const FAULT_BANNERS = 1 << 15;
-        const WS_SUBSCRIPTIONS = 1 << 16;
-        const LOCALE_OR_THEME = 1 << 17;
-        const PRIVACY_ONLY = 1 << 18;
-        const LIVE_FEED_APPEND = 1 << 19;
+        const CHART1_BASE = 1 << 9;
+        const CHART2_RISK = 1 << 10;
+        const CHART3_BASE = 1 << 11;
+        const CHART4_BASE = 1 << 12;
+        const MODAL_SYNC = 1 << 13;
+        const FAULT_BANNERS = 1 << 14;
+        const WS_SUBSCRIPTIONS = 1 << 15;
+        const LOCALE_OR_THEME = 1 << 16;
+        const LIVE_FEED_APPEND = 1 << 17;
+        const MASTER_VIEWPORT = 1 << 18;
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct HyperliquidWalletWarm {
-    pub sidebar_scroll_y: f32,
-    pub overview_scroll_y: f32,
+    pub master_scroll_y: f32,
+    pub left_list_scroll_y: f32,
     pub table_scroll_y: f32,
-    pub sidebar_search: SmolStr,
-    pub tag_filter: Option<SmolStr>,
+    pub master_search: SmolStr,
+    pub left_list_search: SmolStr,
     pub dex_filter: Option<SmolStr>,
-    pub coin_filter: Option<SmolStr>,
-    pub per_tab_search: [SmolStr; 5],
-    pub expanded_subaccounts: Vec<EvmAddress>,
-    pub feed_wallet_filter: Option<EvmAddress>,
+    pub per_tab_search: [SmolStr; 4],
     pub feed_category_filter: u8,
-    pub feed_min_notional_usd: u64,
     pub alert_watermarks: AlertWatermarkState,
 }
 
@@ -123,25 +124,41 @@ pub struct HyperliquidWalletWidget {
     sound_throttle: WalletSoundThrottle,
     viewport_state: ViewportState,
     viewport: ViewportLayout,
+    body_size: LogicalSize,
+    last_win_vp: LogicalSize,
+    win_pane_margin_w: f32,
+    win_pane_margin_h: f32,
+    detail_table_margin_h: f32,
+    left_list_margin_h: f32,
+    last_synced_left_list_h: f32,
     dirty: DirtyFlags,
     pane_lease: Option<PaneLease>,
     book_waker: Option<AddressBookWakerGuard>,
     coord_waker: Option<CoordinatorWakerGuard>,
+    preview_dwell_abort: Option<AbortHandle>,
     focus_seq: u64,
     last_book_gen: u64,
     last_coord_gens: CoordinatorGenerations,
     last_wallet_core_revs: AHashMap<EvmAddress, u64>,
     last_wallet_hist_revs: AHashMap<EvmAddress, u64>,
-    pending_hist_sync: bool,
     pending_role_check_wallet: Option<EvmAddress>,
     last_venue_gen: u64,
     last_tz: UtcOffset,
     last_seen_activity_seq: u64,
     last_ingested_activity_seq: u64,
     was_visible: bool,
-    overview_sort_mode: u8,
-    overview_rows_cache: Vec<OverviewWalletRow>,
-    single_top_positions_cache: Vec<PerpPositionRow>,
+    detail_target: Option<DetailTarget>,
+    detail_tab: DomainTab,
+    expanded_sub_wallets: AHashSet<EvmAddress>,
+    master_projection: MasterProjection,
+    master_proj_rev: u64,
+    master_data_rev: u64,
+    last_master_proj_cards: Option<bool>,
+    left_list_projection: MasterProjection,
+    left_list_proj_rev: u64,
+    left_list_data_rev: u64,
+    left_list_proj_dirty: bool,
+    bundle_compare_cache: Vec<BundleComparisonRow>,
     activity_cache: VecDeque<ActivityEvent>,
     pending_live_feed_events: Vec<ActivityEvent>,
     live_feed_incremental_valid: bool,
@@ -150,10 +167,15 @@ pub struct HyperliquidWalletWidget {
     table_hover_frozen: bool,
     table_sort_deferred: bool,
     table_values_may_resort: bool,
+    pending_post_layout_sync: bool,
+    pending_resize_viewport_sync: bool,
     scratch: ProjectionScratch,
     actions: ActionSink,
     shell: ShellDom,
-    overview: OverviewView,
+    master_table: MasterTableView,
+    master_cards: MasterCardsView,
+    left_list: LeftListView,
+    preview_card: PreviewCardView,
     table: TableView,
     analytics: AnalyticsView,
     modals: ModalsHost,
@@ -180,6 +202,18 @@ impl HyperliquidWalletWidget {
         &self.config
     }
 
+    pub fn detail_target(&self) -> Option<&DetailTarget> {
+        self.detail_target.as_ref()
+    }
+
+    pub const fn detail_tab(&self) -> DomainTab {
+        self.detail_tab
+    }
+
+    pub fn is_detail_open(&self) -> bool {
+        self.detail_target.is_some()
+    }
+
     pub const fn viewport_layout(&self) -> ViewportLayout {
         self.viewport
     }
@@ -188,16 +222,24 @@ impl HyperliquidWalletWidget {
         self.table_hover_frozen
     }
 
-    pub const fn header_tab_bar(&self) -> &TabBarHandle {
-        self.shell.header_tab_bar()
-    }
-
     pub const fn shell(&self) -> &ShellDom {
         &self.shell
     }
 
-    pub const fn overview(&self) -> &OverviewView {
-        &self.overview
+    pub const fn master_table(&self) -> &MasterTableView {
+        &self.master_table
+    }
+
+    pub const fn master_cards(&self) -> &MasterCardsView {
+        &self.master_cards
+    }
+
+    pub const fn left_list(&self) -> &LeftListView {
+        &self.left_list
+    }
+
+    pub const fn preview_card(&self) -> &PreviewCardView {
+        &self.preview_card
     }
 
     pub const fn table(&self) -> &TableView {
@@ -223,11 +265,83 @@ impl HyperliquidWalletWidget {
     fn current_pane_interest(&self, visible: bool) -> PaneInterest {
         PaneInterest {
             visible,
-            focused_wallet: self.config.scope.focused_wallet(),
-            active_tab: self.config.active_tab,
+            inspected: self.detail_target.clone(),
+            active_tab: self.detail_tab,
+            orders_subtab: self.config.orders_subtab,
             history_window: self.config.history_window,
             focus_seq: self.focus_seq,
         }
+    }
+
+    fn sync_active_sub_accounts(&mut self, book: &AddressBookDocument) {
+        let mut active = AHashSet::new();
+        for &parent in &self.expanded_sub_wallets {
+            if let Some(st) = self.engine.state(parent) {
+                for sub in &st.sub_accounts {
+                    active.insert(sub.sub_account_user);
+                }
+            }
+        }
+        if let Some(target) = &self.detail_target {
+            match target {
+                DetailTarget::SubAccount { sub, .. } => {
+                    active.insert(*sub);
+                }
+                DetailTarget::Bundle(bid) => {
+                    if let Some(bundle) = book.bundle(bid)
+                        && bundle.include_sub_accounts
+                    {
+                        for &member in &bundle.members {
+                            if let Some(st) = self.engine.state(member) {
+                                for sub in &st.sub_accounts {
+                                    active.insert(sub.sub_account_user);
+                                }
+                            }
+                        }
+                    }
+                }
+                DetailTarget::Wallet { .. } => {}
+            }
+        }
+        self.engine.set_active_sub_accounts(&active);
+    }
+
+    fn reconcile_detail_target(&mut self, book: &AddressBookDocument) -> bool {
+        let Some(target) = &self.detail_target else {
+            return false;
+        };
+        let still_valid = match target {
+            DetailTarget::Bundle(bid) => book.bundle(bid).is_some(),
+            DetailTarget::Wallet { address } => book.wallet(*address).is_some(),
+            DetailTarget::SubAccount { parent, .. } => book.wallet(*parent).is_some(),
+        };
+        if !still_valid {
+            self.detail_target = None;
+            self.focus_seq = self.focus_seq.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    fn cancel_preview_dwell(&mut self) {
+        if let Some(handle) = self.preview_dwell_abort.take() {
+            handle.abort();
+        }
+    }
+
+    fn schedule_preview_dwell(&mut self, ctx: &WidgetContext<'_>) {
+        self.cancel_preview_dwell();
+        let dispatcher = ctx.host.dispatcher.clone();
+        let dwell_ms = (PREVIEW_HOVER_DWELL_S * 1000.0).ceil() as u64;
+        let handle = ctx
+            .host
+            .runtime
+            .spawn(async move {
+                tokio::time::sleep(Duration::from_millis(dwell_ms)).await;
+                dispatcher.wake();
+            })
+            .abort_handle();
+        self.preview_dwell_abort = Some(handle);
     }
 
     fn sync_from_shared(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -238,15 +352,24 @@ impl HyperliquidWalletWidget {
         let book_snap = self.address_book.load();
         if book_snap.generation != self.last_book_gen {
             self.last_book_gen = book_snap.generation;
-            if self.config.reconcile_scope(&book_snap.document) {
-                ctx.mark_config_dirty();
+            self.left_list_proj_dirty = true;
+            self.expanded_sub_wallets
+                .retain(|addr| book_snap.document.wallet(*addr).is_some());
+            if self.reconcile_detail_target(&book_snap.document) {
+                self.viewport = self.viewport_state.update(self.viewport.pane_width, false);
+                self.table
+                    .sync_hover_card(ctx.ui.window, &ctx.ui.theme, None, None);
+                self.analytics
+                    .handle_hover_leave(ctx.ui.window, &ctx.ui.theme);
+                self.shell.dismiss_overflow(ctx.ui.window);
             }
             self.engine.sync_address_book(&book_snap.document);
+            self.sync_active_sub_accounts(&book_snap.document);
             self.dirty |= DirtyFlags::SHELL_CHROME
-                | DirtyFlags::SIDEBAR_LIST
+                | DirtyFlags::MASTER_PROJECTION
+                | DirtyFlags::LEFT_LIST
+                | DirtyFlags::DETAIL_CHROME
                 | DirtyFlags::TOOLBAR_STATE
-                | DirtyFlags::KPI_STRIP
-                | DirtyFlags::OVERVIEW_POOL
                 | DirtyFlags::TABLE_PROJECTION
                 | DirtyFlags::TABLE_LAYOUT
                 | DirtyFlags::TABLE_VIEWPORT
@@ -266,21 +389,20 @@ impl HyperliquidWalletWidget {
             let loaded = ctx.host.venue_states.is_loaded(VenueId::Hyperliquid);
             self.coordinator.set_venue_loaded(loaded);
             self.dirty |=
-                DirtyFlags::FAULT_BANNERS | DirtyFlags::SIDEBAR_VALUES | DirtyFlags::KPI_STRIP;
+                DirtyFlags::FAULT_BANNERS | DirtyFlags::MASTER_PROJECTION | DirtyFlags::LEFT_LIST;
         }
 
         let gens = self.coordinator.generations();
         if gens != self.last_coord_gens {
             if gens.slots_gen != self.last_coord_gens.slots_gen {
-                self.dirty |= DirtyFlags::SIDEBAR_VALUES
-                    | DirtyFlags::KPI_STRIP
-                    | DirtyFlags::OVERVIEW_POOL
-                    | DirtyFlags::MODAL_SYNC;
+                self.left_list_data_rev = self.left_list_data_rev.wrapping_add(1);
+                self.dirty |=
+                    DirtyFlags::MASTER_PROJECTION | DirtyFlags::LEFT_LIST | DirtyFlags::MODAL_SYNC;
             }
             if gens.wallets_gen != self.last_coord_gens.wallets_gen {
                 let mut changed: Vec<(EvmAddress, u64, u64, WalletAccountState)> = Vec::new();
+                let mut hist_only_updates: Vec<(EvmAddress, u64)> = Vec::new();
                 let mut removed: Vec<EvmAddress> = Vec::new();
-                let mut hist_only_changed = false;
                 self.coordinator.read_state(|s| {
                     for (&addr, &crev) in &s.wallet_core_revs {
                         let hrev = s.wallet_hist_revs.get(&addr).copied().unwrap_or(0);
@@ -289,7 +411,7 @@ impl HyperliquidWalletWidget {
                                 changed.push((addr, crev, hrev, st.clone()));
                             }
                         } else if self.last_wallet_hist_revs.get(&addr).copied() != Some(hrev) {
-                            hist_only_changed = true;
+                            hist_only_updates.push((addr, hrev));
                         }
                     }
                     for &addr in self.last_wallet_core_revs.keys() {
@@ -298,11 +420,16 @@ impl HyperliquidWalletWidget {
                         }
                     }
                 });
+                let hist_only_changed = !hist_only_updates.is_empty();
+                for (addr, hrev) in hist_only_updates {
+                    self.last_wallet_hist_revs.insert(addr, hrev);
+                }
                 if !changed.is_empty() || !removed.is_empty() {
-                    let mut list_changed = !removed.is_empty();
+                    let mut subs_changed_any = !removed.is_empty();
                     for addr in removed {
                         self.last_wallet_core_revs.remove(&addr);
                         self.last_wallet_hist_revs.remove(&addr);
+                        self.engine.remove_ephemeral_state(addr);
                     }
                     for (addr, crev, hrev, st) in changed {
                         if self.pending_role_check_wallet == Some(addr)
@@ -315,7 +442,7 @@ impl HyperliquidWalletWidget {
                             }
                         }
                         let subs_changed = match self.engine.state(addr) {
-                            None => true,
+                            None => !st.sub_accounts.is_empty(),
                             Some(prev) => {
                                 prev.sub_accounts.len() != st.sub_accounts.len()
                                     || prev.sub_accounts.iter().zip(st.sub_accounts.iter()).any(
@@ -327,43 +454,45 @@ impl HyperliquidWalletWidget {
                             }
                         };
                         if subs_changed {
-                            list_changed = true;
+                            subs_changed_any = true;
                         }
                         self.last_wallet_core_revs.insert(addr, crev);
                         self.last_wallet_hist_revs.insert(addr, hrev);
                         self.engine.upsert_wallet_state(st);
                     }
-                    self.dirty |= if list_changed {
-                        DirtyFlags::SIDEBAR_LIST
-                    } else {
-                        DirtyFlags::SIDEBAR_VALUES
-                    };
-                    self.dirty |=
-                        DirtyFlags::KPI_STRIP | DirtyFlags::FAULT_BANNERS | DirtyFlags::MODAL_SYNC;
-                    match self.config.active_tab {
-                        DomainTab::Overview => {
-                            self.dirty |= DirtyFlags::OVERVIEW_POOL;
-                        }
-                        DomainTab::Positions | DomainTab::Orders => {
-                            self.dirty |= DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
-                        }
-                        DomainTab::Activity => {
-                            if self.config.activity_subtab != ActivitySubTab::LiveFeed {
+                    if subs_changed_any {
+                        let book = self.address_book.snapshot();
+                        self.sync_active_sub_accounts(&book.document);
+                        self.left_list_proj_dirty = true;
+                    }
+                    self.left_list_data_rev = self.left_list_data_rev.wrapping_add(1);
+                    self.dirty |= DirtyFlags::MASTER_PROJECTION
+                        | DirtyFlags::LEFT_LIST
+                        | DirtyFlags::FAULT_BANNERS
+                        | DirtyFlags::MODAL_SYNC;
+                    if self.detail_target.is_some() {
+                        match self.detail_tab {
+                            DomainTab::Positions | DomainTab::Orders => {
                                 self.dirty |=
                                     DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
                             }
-                        }
-                        DomainTab::Analytics => {
-                            self.dirty |= DirtyFlags::CHART1_BASE
-                                | DirtyFlags::CHART2_RISK
-                                | DirtyFlags::CHART3_BASE
-                                | DirtyFlags::CHART4_BASE;
+                            DomainTab::Activity => {
+                                if self.config.activity_subtab != ActivitySubTab::LiveFeed {
+                                    self.dirty |=
+                                        DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
+                                }
+                            }
+                            DomainTab::Analytics => {
+                                self.dirty |= DirtyFlags::CHART1_BASE
+                                    | DirtyFlags::CHART2_RISK
+                                    | DirtyFlags::CHART3_BASE
+                                    | DirtyFlags::CHART4_BASE;
+                            }
                         }
                     }
                 }
-                if hist_only_changed {
-                    self.pending_hist_sync = true;
-                    match self.config.active_tab {
+                if hist_only_changed && self.detail_target.is_some() {
+                    match self.detail_tab {
                         DomainTab::Analytics => {
                             self.dirty |= DirtyFlags::CHART1_BASE
                                 | DirtyFlags::CHART2_RISK
@@ -398,23 +527,27 @@ impl HyperliquidWalletWidget {
                         self.evaluate_liq_alerts(ctx, &delta.liq_risk_updates, now_ms);
                     }
                     if delta.changed_coins > 0 {
-                        self.dirty |= DirtyFlags::SIDEBAR_VALUES | DirtyFlags::KPI_STRIP;
-                        match self.config.active_tab {
-                            DomainTab::Overview => self.dirty |= DirtyFlags::OVERVIEW_POOL,
-                            DomainTab::Positions => {
-                                if self.table_hover_frozen {
-                                    self.table_sort_deferred = true;
-                                    self.table_values_may_resort = false;
-                                } else {
-                                    self.table_values_may_resort = true;
+                        if self.detail_target.is_none() {
+                            self.dirty |= DirtyFlags::MASTER_PROJECTION;
+                        } else {
+                            self.left_list_data_rev = self.left_list_data_rev.wrapping_add(1);
+                            self.dirty |= DirtyFlags::LEFT_LIST;
+                            match self.detail_tab {
+                                DomainTab::Positions => {
+                                    if self.table_hover_frozen {
+                                        self.table_sort_deferred = true;
+                                        self.table_values_may_resort = false;
+                                    } else {
+                                        self.table_values_may_resort = true;
+                                    }
+                                    self.dirty |= DirtyFlags::TABLE_VALUES;
                                 }
-                                self.dirty |= DirtyFlags::TABLE_VALUES;
-                            }
-                            DomainTab::Orders | DomainTab::Activity => {
-                                self.dirty |= DirtyFlags::TABLE_VALUES;
-                            }
-                            DomainTab::Analytics => {
-                                self.dirty |= DirtyFlags::CHART2_RISK;
+                                DomainTab::Orders | DomainTab::Activity => {
+                                    self.dirty |= DirtyFlags::TABLE_VALUES;
+                                }
+                                DomainTab::Analytics => {
+                                    self.dirty |= DirtyFlags::CHART2_RISK;
+                                }
                             }
                         }
                     }
@@ -444,7 +577,8 @@ impl HyperliquidWalletWidget {
                             self.activity_cache.push_front(ev.clone());
                         }
                     }
-                    if self.config.active_tab == DomainTab::Activity
+                    if self.detail_target.is_some()
+                        && self.detail_tab == DomainTab::Activity
                         && self.config.activity_subtab == ActivitySubTab::LiveFeed
                     {
                         if self.live_feed_incremental_valid {
@@ -490,12 +624,16 @@ impl HyperliquidWalletWidget {
             let (label, wallet_alerts) = match &last_wallet {
                 Some((addr, lbl, alerts)) if *addr == ev.wallet => (lbl.clone(), *alerts),
                 _ => {
-                    let resolved = book.document.wallet(ev.wallet).map_or_else(
-                        || (format_short_address(ev.wallet), true),
-                        |w| (w.display_name(), w.alerts_enabled),
-                    );
-                    last_wallet = Some((ev.wallet, resolved.0.clone(), resolved.1));
-                    resolved
+                    let lbl = book
+                        .document
+                        .wallet(ev.wallet)
+                        .map(|w| w.display_name())
+                        .unwrap_or_else(|| format_short_address(ev.wallet));
+                    let enabled = resolve_alerts_enabled(&book.document, ev.wallet, |a| {
+                        self.engine.parent_wallet_of(a)
+                    });
+                    last_wallet = Some((ev.wallet, lbl.clone(), enabled));
+                    (lbl, enabled)
                 }
             };
             if let Some(em) = self.alert_engine.evaluate_activity(
@@ -503,7 +641,6 @@ impl HyperliquidWalletWidget {
                 label.as_str(),
                 wallet_alerts,
                 &self.config.alerts,
-                self.config.privacy_mode,
                 false,
                 tr,
             ) {
@@ -535,10 +672,13 @@ impl HyperliquidWalletWidget {
         let tr = ctx.host.language.translate();
         let wall_ms = SystemWalletClock.now_ms();
         for (addr, coin, dist, mark_px) in updates {
-            let (label, wallet_alerts) = book.document.wallet(*addr).map_or_else(
-                || (format_short_address(*addr), true),
-                |w| (w.display_name(), w.alerts_enabled),
-            );
+            let label = book
+                .document
+                .wallet(*addr)
+                .map(|w| w.display_name())
+                .unwrap_or_else(|| format_short_address(*addr));
+            let wallet_alerts =
+                resolve_alerts_enabled(&book.document, *addr, |a| self.engine.parent_wallet_of(a));
             if let Some(em) = self.alert_engine.evaluate_liq_distance(
                 *addr,
                 label.as_str(),
@@ -576,12 +716,54 @@ impl HyperliquidWalletWidget {
 
     fn handle_action(&mut self, action: ViewAction, ctx: &mut WidgetContext<'_>) {
         let now_ms = self.clock.now_ms();
+        let now_s = ctx.ui.window.clock_s();
         match action {
+            ViewAction::BodyResized { width, height } => {
+                if width.is_finite() && height.is_finite() && width > 1.0 && height > 1.0 {
+                    self.body_size = LogicalSize::new(ui::math::px(width), ui::math::px(height));
+                }
+                let next = self
+                    .viewport_state
+                    .update(width, self.detail_target.is_some());
+                if next != self.viewport {
+                    let prev = self.viewport;
+                    self.viewport = next;
+                    if self.detail_target.is_none() {
+                        if next.master_toolbar_compact != prev.master_toolbar_compact {
+                            self.dirty |= DirtyFlags::SHELL_CHROME;
+                        }
+                        self.dirty |= DirtyFlags::MASTER_VIEWPORT;
+                    } else {
+                        if next.left_list_visible != prev.left_list_visible
+                            || next.toolbar_tier != prev.toolbar_tier
+                        {
+                            self.dirty |= DirtyFlags::SHELL_CHROME
+                                | DirtyFlags::DETAIL_CHROME
+                                | DirtyFlags::TOOLBAR_STATE;
+                        }
+                        if next.left_list_visible && !prev.left_list_visible {
+                            self.dirty |= DirtyFlags::LEFT_LIST;
+                        }
+                        if next.width_tier != prev.width_tier {
+                            self.dirty |= DirtyFlags::TABLE_LAYOUT
+                                | DirtyFlags::TABLE_VIEWPORT
+                                | DirtyFlags::CHART1_BASE
+                                | DirtyFlags::CHART2_RISK
+                                | DirtyFlags::CHART3_BASE
+                                | DirtyFlags::CHART4_BASE;
+                        }
+                    }
+                }
+            }
+            ViewAction::OpenDetail(target) => {
+                self.open_detail(target, ctx);
+            }
+            ViewAction::CloseDetail => {
+                self.close_detail(ctx);
+            }
             ViewAction::SelectDomainTab(tab) => {
-                if self.config.active_tab != tab {
-                    self.config.active_tab = tab;
-                    ctx.mark_config_dirty();
-                    self.shell.set_active_tab(ctx.ui.window, tab, &ctx.ui.theme);
+                if self.detail_tab != tab {
+                    self.detail_tab = tab;
                     self.table_hover_frozen = false;
                     self.table_sort_deferred = false;
                     self.scratch.set_hover_frozen(false, &[]);
@@ -589,9 +771,10 @@ impl HyperliquidWalletWidget {
                         .sync_hover_card(ctx.ui.window, &ctx.ui.theme, None, None);
                     self.analytics
                         .handle_hover_leave(ctx.ui.window, &ctx.ui.theme);
+                    self.shell.dismiss_overflow(ctx.ui.window);
                     self.dirty |= DirtyFlags::SHELL_CHROME
+                        | DirtyFlags::DETAIL_CHROME
                         | DirtyFlags::TOOLBAR_STATE
-                        | DirtyFlags::OVERVIEW_POOL
                         | DirtyFlags::TABLE_PROJECTION
                         | DirtyFlags::TABLE_LAYOUT
                         | DirtyFlags::TABLE_VIEWPORT
@@ -602,187 +785,190 @@ impl HyperliquidWalletWidget {
                         | DirtyFlags::WS_SUBSCRIPTIONS;
                 }
             }
-            ViewAction::BodyResized { width, .. } => {
-                let next = self
-                    .viewport_state
-                    .update(width, self.config.sidebar_collapsed);
-                if next != self.viewport {
-                    let tier_changed = next.width_tier != self.viewport.width_tier
-                        || next.toolbar_tier != self.viewport.toolbar_tier
-                        || next.sidebar_visible != self.viewport.sidebar_visible;
-                    self.viewport = next;
-                    self.dirty |= DirtyFlags::SHELL_CHROME
-                        | DirtyFlags::TOOLBAR_STATE
-                        | DirtyFlags::KPI_STRIP
-                        | DirtyFlags::TABLE_LAYOUT
-                        | DirtyFlags::TABLE_VIEWPORT
-                        | DirtyFlags::OVERVIEW_POOL;
-                    if tier_changed {
-                        self.dirty |= DirtyFlags::SIDEBAR_LIST
-                            | DirtyFlags::CHART1_BASE
-                            | DirtyFlags::CHART2_RISK
-                            | DirtyFlags::CHART3_BASE
-                            | DirtyFlags::CHART4_BASE;
-                    }
-                }
-            }
-            ViewAction::ToggleSidebarCollapsed => {
-                self.config.sidebar_collapsed = !self.config.sidebar_collapsed;
-                ctx.mark_config_dirty();
-                self.viewport = self
-                    .viewport_state
-                    .update(self.viewport.pane_width, self.config.sidebar_collapsed);
-                self.dirty |= DirtyFlags::SHELL_CHROME
-                    | DirtyFlags::SIDEBAR_LIST
-                    | DirtyFlags::TOOLBAR_STATE
-                    | DirtyFlags::KPI_STRIP
-                    | DirtyFlags::OVERVIEW_POOL
-                    | DirtyFlags::TABLE_LAYOUT
-                    | DirtyFlags::TABLE_VIEWPORT
-                    | DirtyFlags::CHART1_BASE
-                    | DirtyFlags::CHART2_RISK
-                    | DirtyFlags::CHART3_BASE
-                    | DirtyFlags::CHART4_BASE;
-            }
-            ViewAction::SidebarSearchChanged(q) => {
-                if self.warm.sidebar_search != q {
-                    self.warm.sidebar_search = q;
-                    self.shell.set_sidebar_scroll_y(0.0);
-                    self.dirty |= DirtyFlags::SIDEBAR_LIST;
-                }
-            }
-            ViewAction::SelectScopeCombobox(opt) => {
-                let next_scope = match opt
-                    .and_then(|idx| self.shell.resolve_scope_combo_target(idx))
+            ViewAction::SelectTargetCombobox(opt) => {
+                if let Some(idx) = opt
+                    && let Some(target) = self.shell.resolve_target_combo(idx)
                 {
-                    None => ActiveScope::AllWallets,
-                    Some(ScopeComboTarget::Bundle(bundle_id)) => ActiveScope::Bundle { bundle_id },
-                    Some(ScopeComboTarget::Wallet(address)) => ActiveScope::Wallet {
-                        address,
-                        sub_account: None,
-                        merge_sub_accounts: false,
-                    },
-                    Some(ScopeComboTarget::SubAccount { master, sub }) => ActiveScope::Wallet {
-                        address: master,
-                        sub_account: Some(sub),
-                        merge_sub_accounts: false,
-                    },
-                };
-                self.apply_scope(next_scope, ctx);
-            }
-            ViewAction::ClickSidebarBundle(bundle_id) => {
-                let next = match &self.config.scope {
-                    ActiveScope::Bundle { bundle_id: cur } if cur == &bundle_id => {
-                        ActiveScope::AllWallets
-                    }
-                    _ => ActiveScope::Bundle { bundle_id },
-                };
-                self.apply_scope(next, ctx);
-            }
-            ViewAction::ClickSidebarWallet(address) => {
-                let next = match &self.config.scope {
-                    ActiveScope::Wallet {
-                        address: cur,
-                        sub_account: None,
-                        ..
-                    } if *cur == address => ActiveScope::AllWallets,
-                    _ => ActiveScope::Wallet {
-                        address,
-                        sub_account: None,
-                        merge_sub_accounts: false,
-                    },
-                };
-                self.apply_scope(next, ctx);
-            }
-            ViewAction::ClickSidebarSubAccount { master, sub } => {
-                let next = match &self.config.scope {
-                    ActiveScope::Wallet {
-                        address: cur,
-                        sub_account: Some(cur_sub),
-                        ..
-                    } if *cur == master && *cur_sub == sub => ActiveScope::AllWallets,
-                    _ => ActiveScope::Wallet {
-                        address: master,
-                        sub_account: Some(sub),
-                        merge_sub_accounts: false,
-                    },
-                };
-                self.apply_scope(next, ctx);
-            }
-            ViewAction::ToggleSubAccountsExpand(addr) => {
-                if let Some(pos) = self
-                    .warm
-                    .expanded_subaccounts
-                    .iter()
-                    .position(|a| *a == addr)
-                {
-                    self.warm.expanded_subaccounts.remove(pos);
-                } else {
-                    self.warm.expanded_subaccounts.push(addr);
+                    self.open_detail(target, ctx);
                 }
-                self.dirty |= DirtyFlags::SIDEBAR_LIST;
             }
-            ViewAction::ToggleMergeSubAccounts(addr) => {
-                let next = match &self.config.scope {
-                    ActiveScope::Wallet {
-                        address,
-                        sub_account: None,
-                        merge_sub_accounts,
-                    } if *address == addr => ActiveScope::Wallet {
-                        address: addr,
-                        sub_account: None,
-                        merge_sub_accounts: !merge_sub_accounts,
-                    },
-                    _ => ActiveScope::Wallet {
-                        address: addr,
-                        sub_account: None,
-                        merge_sub_accounts: true,
-                    },
-                };
-                self.apply_scope(next, ctx);
+            ViewAction::LeftListSearchChanged(q) => {
+                if self.warm.left_list_search != q {
+                    self.warm.left_list_search = q;
+                    self.warm.left_list_scroll_y = 0.0;
+                    self.left_list.set_scroll_y(ctx.ui.window, 0.0);
+                    self.left_list_proj_dirty = true;
+                    self.dirty |= DirtyFlags::LEFT_LIST;
+                }
             }
-            ViewAction::OpenSidebarWalletMenu { address, pos } => {
-                self.open_wallet_context_menu(ctx, address, pos);
+            ViewAction::LeftListScrollTo(off) => {
+                self.warm.left_list_scroll_y = off;
+                self.left_list.set_scroll_y(ctx.ui.window, off);
+                self.dirty |= DirtyFlags::LEFT_LIST;
             }
-            ViewAction::OpenSidebarBundleMenu { bundle_id, pos } => {
-                self.open_bundle_context_menu(ctx, bundle_id, pos);
-            }
-            ViewAction::SidebarScrollDelta(delta) => {
-                self.shell.scroll_sidebar_by(delta);
-                self.warm.sidebar_scroll_y = self.shell.sidebar_scroll_y();
-                self.dirty |= DirtyFlags::SIDEBAR_VALUES;
-            }
-            ViewAction::SidebarScrollTo(off) => {
-                self.shell.set_sidebar_scroll_y(off);
-                self.warm.sidebar_scroll_y = self.shell.sidebar_scroll_y();
-                self.dirty |= DirtyFlags::SIDEBAR_VALUES;
-            }
-            ViewAction::SidebarViewportResized { height } => {
-                self.shell.set_sidebar_viewport_h(height);
-                self.dirty |= DirtyFlags::SIDEBAR_LIST;
+            ViewAction::MasterSearchChanged(q) => {
+                if self.warm.master_search != q {
+                    self.warm.master_search = q;
+                    self.warm.master_scroll_y = 0.0;
+                    self.master_table.set_scroll_y(ctx.ui.window, 0.0);
+                    self.dirty |= DirtyFlags::MASTER_PROJECTION;
+                }
             }
             ViewAction::SetOverviewViewMode(mode) => {
                 if self.config.overview_view_mode != mode {
                     self.config.overview_view_mode = mode;
                     ctx.mark_config_dirty();
-                    self.dirty |= DirtyFlags::TOOLBAR_STATE | DirtyFlags::OVERVIEW_POOL;
+                    self.preview_card.hide(ctx.ui.window);
+                    self.cancel_preview_dwell();
+                    self.master_table.cancel_drag(ctx.ui.window);
+                    self.master_cards.cancel_drag(ctx.ui.window);
+                    self.dirty |= DirtyFlags::SHELL_CHROME | DirtyFlags::MASTER_VIEWPORT;
                 }
             }
             ViewAction::SetTagFilter(tag) => {
-                if self.warm.tag_filter != tag {
-                    self.warm.tag_filter = tag;
-                    self.dirty |= DirtyFlags::OVERVIEW_POOL;
+                if self.config.master_tag_filter != tag {
+                    self.config.master_tag_filter = tag;
+                    ctx.mark_config_dirty();
+                    self.dirty |= DirtyFlags::SHELL_CHROME | DirtyFlags::MASTER_PROJECTION;
                 }
             }
-            ViewAction::SetOverviewSort(col) => {
-                self.overview_sort_mode = col;
-                self.dirty |= DirtyFlags::OVERVIEW_POOL;
+            ViewAction::SetMasterSort(col) => {
+                if self.config.master_sort_column != col {
+                    self.config.master_sort_column = col;
+                    if col.is_some() {
+                        self.config.master_sort_dir = SortDirection::Desc;
+                    }
+                    ctx.mark_config_dirty();
+                    self.dirty |= DirtyFlags::SHELL_CHROME | DirtyFlags::MASTER_PROJECTION;
+                }
+            }
+            ViewAction::CycleMasterSort(col) => {
+                self.config.cycle_master_sort(col);
+                ctx.mark_config_dirty();
+                self.dirty |= DirtyFlags::SHELL_CHROME | DirtyFlags::MASTER_PROJECTION;
+            }
+            ViewAction::ToggleMasterCategoryCollapsed(cat) => {
+                match cat {
+                    MasterCategory::Bundles => {
+                        self.config.bundles_collapsed = !self.config.bundles_collapsed;
+                    }
+                    MasterCategory::Wallets => {
+                        self.config.wallets_collapsed = !self.config.wallets_collapsed;
+                    }
+                }
+                ctx.mark_config_dirty();
+                self.left_list_proj_dirty = true;
+                self.dirty |= DirtyFlags::MASTER_PROJECTION | DirtyFlags::LEFT_LIST;
+            }
+            ViewAction::ToggleSubExpand(addr) => {
+                if !self.expanded_sub_wallets.remove(&addr) {
+                    self.expanded_sub_wallets.insert(addr);
+                }
+                let book = self.address_book.snapshot();
+                self.sync_active_sub_accounts(&book.document);
+                self.left_list_proj_dirty = true;
+                self.dirty |= DirtyFlags::MASTER_PROJECTION
+                    | DirtyFlags::LEFT_LIST
+                    | DirtyFlags::DETAIL_CHROME;
+            }
+            ViewAction::ReorderInBand {
+                target,
+                anchor,
+                placement,
+            } => {
+                self.apply_reorder_in_band(target, anchor, placement);
+            }
+            ViewAction::OpenContextMenu { target, pos } => {
+                self.preview_card.hide(ctx.ui.window);
+                self.cancel_preview_dwell();
+                self.open_target_context_menu(ctx, target, pos);
+            }
+            ViewAction::MasterScrollTo(off) => {
+                self.warm.master_scroll_y = off;
+                self.dirty |= DirtyFlags::MASTER_VIEWPORT;
+            }
+            ViewAction::MasterTableViewportResized | ViewAction::MasterCardsViewportResized => {
+                self.dirty |= DirtyFlags::MASTER_VIEWPORT;
+            }
+            ViewAction::MasterCardDrag(ev) => {
+                if let Some((target, anchor, placement)) =
+                    self.master_cards.handle_drag_event(ctx.ui.window, ev)
+                {
+                    self.apply_reorder_in_band(target, anchor, placement);
+                }
+            }
+            ViewAction::MasterHoverChange { target, point } => {
+                if self.detail_target.is_some() {
+                    self.preview_card.hide(ctx.ui.window);
+                    self.cancel_preview_dwell();
+                } else {
+                    let book = self.address_book.snapshot();
+                    let tr = ctx.host.language.translate();
+                    let was_pending = self.preview_card.has_pending();
+                    self.preview_card.on_hover_change(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        target,
+                        point,
+                        now_s,
+                        &book.document,
+                        &self.engine,
+                        tr,
+                    );
+                    if self.preview_card.has_pending() {
+                        if !was_pending {
+                            self.schedule_preview_dwell(ctx);
+                        }
+                    } else {
+                        self.cancel_preview_dwell();
+                    }
+                }
+            }
+            ViewAction::MasterHoverMove { target, point } => {
+                if self.detail_target.is_some() {
+                    self.preview_card.hide(ctx.ui.window);
+                    self.cancel_preview_dwell();
+                } else {
+                    let book = self.address_book.snapshot();
+                    let tr = ctx.host.language.translate();
+                    let was_pending = self.preview_card.has_pending();
+                    self.preview_card.on_hover_move(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        &target,
+                        point,
+                        now_s,
+                        &book.document,
+                        &self.engine,
+                        tr,
+                    );
+                    if self.preview_card.has_pending() {
+                        if !was_pending {
+                            self.schedule_preview_dwell(ctx);
+                        }
+                    } else {
+                        self.cancel_preview_dwell();
+                    }
+                }
+            }
+            ViewAction::ToggleMasterFilterPopover => {
+                let book = self.address_book.snapshot();
+                self.shell.toggle_master_filter_popover(
+                    &mut ctx.ui,
+                    &self.config,
+                    &book.document,
+                    &ctx.host.language,
+                );
+            }
+            ViewAction::MasterFilterPopoverDismissed => {
+                self.shell.on_master_filter_dismissed();
             }
             ViewAction::SetPositionsSubTab(sub) => {
                 if self.config.positions_subtab != sub {
                     self.config.positions_subtab = sub;
                     ctx.mark_config_dirty();
-                    self.dirty |= DirtyFlags::TOOLBAR_STATE
+                    self.dirty |= DirtyFlags::DETAIL_CHROME
+                        | DirtyFlags::TOOLBAR_STATE
                         | DirtyFlags::TABLE_PROJECTION
                         | DirtyFlags::TABLE_LAYOUT
                         | DirtyFlags::TABLE_VIEWPORT;
@@ -791,20 +977,23 @@ impl HyperliquidWalletWidget {
             ViewAction::SetDexFilter(dex) => {
                 if self.warm.dex_filter != dex {
                     self.warm.dex_filter = dex;
-                    self.dirty |= DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
+                    self.dirty |= DirtyFlags::DETAIL_CHROME
+                        | DirtyFlags::TABLE_PROJECTION
+                        | DirtyFlags::TABLE_VIEWPORT;
                 }
             }
             ViewAction::SetDustFilter(dust) => {
                 if self.config.dust_filter != dust {
                     self.config.dust_filter = dust;
                     ctx.mark_config_dirty();
-                    self.dirty |= DirtyFlags::TOOLBAR_STATE
+                    self.dirty |= DirtyFlags::DETAIL_CHROME
+                        | DirtyFlags::TOOLBAR_STATE
                         | DirtyFlags::TABLE_PROJECTION
                         | DirtyFlags::TABLE_VIEWPORT;
                 }
             }
             ViewAction::SetCoinSearch(q) => {
-                let idx = self.config.active_tab.index();
+                let idx = self.detail_tab.index();
                 if self.warm.per_tab_search[idx] != q {
                     self.warm.per_tab_search[idx] = q;
                     self.dirty |= DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
@@ -814,17 +1003,20 @@ impl HyperliquidWalletWidget {
                 if self.config.orders_subtab != sub {
                     self.config.orders_subtab = sub;
                     ctx.mark_config_dirty();
-                    self.dirty |= DirtyFlags::TOOLBAR_STATE
+                    self.dirty |= DirtyFlags::DETAIL_CHROME
+                        | DirtyFlags::TOOLBAR_STATE
                         | DirtyFlags::TABLE_PROJECTION
                         | DirtyFlags::TABLE_LAYOUT
-                        | DirtyFlags::TABLE_VIEWPORT;
+                        | DirtyFlags::TABLE_VIEWPORT
+                        | DirtyFlags::WS_SUBSCRIPTIONS;
                 }
             }
             ViewAction::SetActivitySubTab(sub) => {
                 if self.config.activity_subtab != sub {
                     self.config.activity_subtab = sub;
                     ctx.mark_config_dirty();
-                    self.dirty |= DirtyFlags::TOOLBAR_STATE
+                    self.dirty |= DirtyFlags::DETAIL_CHROME
+                        | DirtyFlags::TOOLBAR_STATE
                         | DirtyFlags::TABLE_PROJECTION
                         | DirtyFlags::TABLE_LAYOUT
                         | DirtyFlags::TABLE_VIEWPORT
@@ -835,7 +1027,8 @@ impl HyperliquidWalletWidget {
                 if self.config.history_window != win {
                     self.config.history_window = win;
                     ctx.mark_config_dirty();
-                    self.dirty |= DirtyFlags::TOOLBAR_STATE
+                    self.dirty |= DirtyFlags::DETAIL_CHROME
+                        | DirtyFlags::TOOLBAR_STATE
                         | DirtyFlags::TABLE_PROJECTION
                         | DirtyFlags::TABLE_VIEWPORT
                         | DirtyFlags::WS_SUBSCRIPTIONS;
@@ -844,14 +1037,17 @@ impl HyperliquidWalletWidget {
             ViewAction::SetFeedCategory(cat) => {
                 if self.warm.feed_category_filter != cat {
                     self.warm.feed_category_filter = cat;
-                    self.dirty |= DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
+                    self.dirty |= DirtyFlags::DETAIL_CHROME
+                        | DirtyFlags::TABLE_PROJECTION
+                        | DirtyFlags::TABLE_VIEWPORT;
                 }
             }
             ViewAction::SetAnalyticsRange(r) => {
                 if self.config.analytics_range != r {
                     self.config.analytics_range = r;
                     ctx.mark_config_dirty();
-                    self.dirty |= DirtyFlags::TOOLBAR_STATE
+                    self.dirty |= DirtyFlags::DETAIL_CHROME
+                        | DirtyFlags::TOOLBAR_STATE
                         | DirtyFlags::CHART1_BASE
                         | DirtyFlags::CHART3_BASE
                         | DirtyFlags::CHART4_BASE;
@@ -861,43 +1057,44 @@ impl HyperliquidWalletWidget {
                 if self.config.analytics_series != s {
                     self.config.analytics_series = s;
                     ctx.mark_config_dirty();
-                    self.dirty |= DirtyFlags::TOOLBAR_STATE | DirtyFlags::CHART1_BASE;
+                    self.dirty |= DirtyFlags::DETAIL_CHROME
+                        | DirtyFlags::TOOLBAR_STATE
+                        | DirtyFlags::CHART1_BASE;
                 }
             }
             ViewAction::SetAnalyticsScope(s) => {
                 if self.config.analytics_scope != s {
                     self.config.analytics_scope = s;
                     ctx.mark_config_dirty();
-                    self.dirty |= DirtyFlags::TOOLBAR_STATE | DirtyFlags::CHART1_BASE;
+                    self.dirty |= DirtyFlags::DETAIL_CHROME
+                        | DirtyFlags::TOOLBAR_STATE
+                        | DirtyFlags::CHART1_BASE;
                 }
             }
             ViewAction::ToggleAnalyticsDrawdown => {
                 self.config.analytics_show_drawdown = !self.config.analytics_show_drawdown;
                 ctx.mark_config_dirty();
-                self.dirty |= DirtyFlags::TOOLBAR_STATE | DirtyFlags::CHART1_BASE;
-            }
-            ViewAction::ExportCsv => {
-                let tr = ctx.host.language.translate();
-                let csv = match self.config.active_tab {
-                    DomainTab::Overview => {
-                        export_overview_csv(&self.overview_rows_cache, self.config.privacy_mode, tr)
-                    }
-                    _ => {
-                        let (cols, rows) = self.table.projected_rows_for_csv();
-                        export_table_csv(cols, &rows, tr)
-                    }
-                };
-                ctx.host.set_clipboard(&csv);
-                ctx.push_toast(ToastItem::new(
-                    ToastTone::Success,
-                    tr.text("widget.hyperliquid_wallet.toolbar.csv_copied"),
-                ));
+                self.dirty |=
+                    DirtyFlags::DETAIL_CHROME | DirtyFlags::TOOLBAR_STATE | DirtyFlags::CHART1_BASE;
             }
             ViewAction::ToggleOverflowPopover => {
+                let book = self.address_book.snapshot();
+                let dex_options = self
+                    .detail_target
+                    .as_ref()
+                    .map(|t| self.engine.collect_target_dexes(t, &book.document))
+                    .unwrap_or_default();
+                let is_single = self
+                    .detail_target
+                    .as_ref()
+                    .is_some_and(DetailTarget::is_single_account);
                 self.shell.toggle_overflow_popover(
                     &mut ctx.ui,
+                    self.detail_tab,
                     &self.config,
-                    self.viewport.toolbar_tier,
+                    self.warm.dex_filter.as_deref(),
+                    &dex_options,
+                    is_single,
                     &ctx.host.language,
                 );
             }
@@ -905,13 +1102,12 @@ impl HyperliquidWalletWidget {
                 self.shell.on_overflow_dismissed();
             }
             ViewAction::ToggleAlertsPopover => {
-                self.shell.dismiss_overflow(ctx.ui.window);
-                let anchor =
-                    if self.viewport.toolbar_tier == crate::viewport::ToolbarTier::UltraNarrow {
-                        self.shell.overflow_btn().root()
-                    } else {
-                        self.shell.alerts_btn().root()
-                    };
+                if self.detail_target.is_some() {
+                    self.modals.dismiss_alerts_popover(ctx.ui.window);
+                    return;
+                }
+                self.shell.dismiss_master_filter(ctx.ui.window);
+                let anchor = self.shell.alerts_btn_node();
                 self.modals.toggle_alerts_popover(
                     &mut ctx.ui,
                     anchor,
@@ -922,24 +1118,14 @@ impl HyperliquidWalletWidget {
             ViewAction::AlertsPopoverDismissed => {
                 self.modals.on_alerts_dismissed();
             }
-            ViewAction::TogglePrivacy => {
-                self.config.privacy_mode = !self.config.privacy_mode;
-                ctx.mark_config_dirty();
-                self.shell.sync_privacy_button(
-                    ctx.ui.window,
-                    self.config.privacy_mode,
-                    &ctx.ui.theme,
-                    &ctx.host.language,
-                );
-                self.live_feed_incremental_valid = false;
-                self.pending_live_feed_events.clear();
-                self.dirty |= DirtyFlags::PRIVACY_ONLY;
-            }
             ViewAction::ConnectHyperliquid => {
                 ctx.request_venue_action(VenueHostRequest::Connect(VenueId::Hyperliquid));
             }
             ViewAction::OpenConnections => {
                 ctx.request_venue_action(VenueHostRequest::OpenConnectionCenter);
+            }
+            ViewAction::RetryTarget(target) => {
+                self.coordinator.retry_target(&target);
             }
             ViewAction::RetryWallet(addr) => {
                 self.coordinator.retry_wallet(addr);
@@ -947,59 +1133,20 @@ impl HyperliquidWalletWidget {
             ViewAction::RetryAllFailed => {
                 let _ = self.coordinator.retry_failed_wallets();
             }
-            ViewAction::InspectWallet(addr) => {
-                self.apply_scope(
-                    ActiveScope::Wallet {
-                        address: addr,
-                        sub_account: None,
-                        merge_sub_accounts: false,
-                    },
-                    ctx,
-                );
-            }
-            ViewAction::OverviewScrollTo(off) => {
-                self.overview.set_scroll_y(ctx.ui.window, off);
-                self.warm.overview_scroll_y = self.overview.scroll_y();
-                self.dirty |= DirtyFlags::OVERVIEW_POOL;
-            }
-            ViewAction::OverviewViewportResized { width, height } => {
-                self.overview.set_viewport(width, height);
-                self.dirty |= DirtyFlags::OVERVIEW_POOL;
-            }
-            ViewAction::OverviewCurveHover {
-                local_x,
-                screen_pos,
-                ..
-            } => {
-                self.overview.handle_curve_hover(
-                    ctx.ui.window,
-                    &ctx.ui.theme,
-                    local_x,
-                    screen_pos,
-                    self.config.privacy_mode,
-                    self.last_tz,
-                );
-            }
-            ViewAction::OverviewCurveLeave => {
-                self.overview
-                    .handle_curve_leave(ctx.ui.window, &ctx.ui.theme);
-            }
-            ViewAction::OverviewTopPosClick(listing) => {
-                ctx.publish_follow(InstrumentSelection::new(listing));
-            }
             ViewAction::TableSortColumn(col) => {
                 if let Some(kind) = active_table_kind(
-                    self.config.active_tab,
+                    self.detail_tab,
                     self.config.positions_subtab,
                     self.config.orders_subtab,
                     self.config.activity_subtab,
-                ) {
+                ) && kind != TableKind::LiveFeed
+                {
                     let spec = self.config.sort_prefs.toggle_column(kind, col);
                     ctx.mark_config_dirty();
                     self.table_hover_frozen = false;
                     self.table_sort_deferred = false;
                     self.scratch.set_hover_frozen(false, &[]);
-                    let q = self.warm.per_tab_search[self.config.active_tab.index()].clone();
+                    let q = self.warm.per_tab_search[self.detail_tab.index()].clone();
                     self.table
                         .reproject_only(spec, q.as_str(), &mut self.scratch);
                     self.dirty |= DirtyFlags::TABLE_LAYOUT | DirtyFlags::TABLE_VIEWPORT;
@@ -1029,7 +1176,7 @@ impl HyperliquidWalletWidget {
                     self.table_hover_frozen = false;
                     if std::mem::take(&mut self.table_sort_deferred) {
                         let kind = active_table_kind(
-                            self.config.active_tab,
+                            self.detail_tab,
                             self.config.positions_subtab,
                             self.config.orders_subtab,
                             self.config.activity_subtab,
@@ -1039,7 +1186,7 @@ impl HyperliquidWalletWidget {
                             column: default_sort_column(kind),
                             direction: SortDirection::Desc,
                         });
-                        let q = self.warm.per_tab_search[self.config.active_tab.index()].clone();
+                        let q = self.warm.per_tab_search[self.detail_tab.index()].clone();
                         self.table
                             .reproject_only(sort, q.as_str(), &mut self.scratch);
                         self.dirty |= DirtyFlags::TABLE_VIEWPORT;
@@ -1071,19 +1218,16 @@ impl HyperliquidWalletWidget {
                 ctx.publish_follow(InstrumentSelection::new(listing));
             }
             ViewAction::ContextFilterCoin(coin) => {
-                let idx = self.config.active_tab.index();
-                self.shell.sync_tab_search_value(
-                    ctx.ui.window,
-                    self.config.active_tab,
-                    coin.as_str(),
-                );
+                let idx = self.detail_tab.index();
+                self.shell
+                    .sync_tab_search_value(ctx.ui.window, self.detail_tab, coin.as_str());
                 self.warm.per_tab_search[idx] = coin;
                 self.dirty |= DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
             }
             ViewAction::ContextClearCoinFilter => {
-                let idx = self.config.active_tab.index();
+                let idx = self.detail_tab.index();
                 self.shell
-                    .sync_tab_search_value(ctx.ui.window, self.config.active_tab, "");
+                    .sync_tab_search_value(ctx.ui.window, self.detail_tab, "");
                 self.warm.per_tab_search[idx] = SmolStr::default();
                 self.dirty |= DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
             }
@@ -1140,14 +1284,14 @@ impl HyperliquidWalletWidget {
                 local_y,
                 screen_pos,
             } => {
+                let series_mode = self.effective_analytics_series_mode();
                 self.analytics.handle_equity_hover(
                     ctx.ui.window,
                     &ctx.ui.theme,
                     local_x,
                     local_y,
                     screen_pos,
-                    self.config.analytics_series,
-                    self.config.privacy_mode,
+                    series_mode,
                     self.last_tz,
                     &ctx.host.language,
                 );
@@ -1170,7 +1314,6 @@ impl HyperliquidWalletWidget {
                     local_x,
                     local_y,
                     screen_pos,
-                    self.config.privacy_mode,
                     self.last_tz,
                     &ctx.host.language,
                 );
@@ -1186,23 +1329,22 @@ impl HyperliquidWalletWidget {
                     local_x,
                     local_y,
                     screen_pos,
-                    self.config.privacy_mode,
                     &ctx.host.language,
                 );
             }
             ViewAction::CoinPnlBarClick(local_x) => {
                 if let Some(coin) = self.analytics.coin_bar_at(local_x) {
-                    self.config.active_tab = DomainTab::Activity;
+                    self.detail_tab = DomainTab::Activity;
                     self.config.activity_subtab = ActivitySubTab::Fills;
                     self.warm.per_tab_search[DomainTab::Activity.index()] = coin;
-                    self.shell
-                        .set_active_tab(ctx.ui.window, DomainTab::Activity, &ctx.ui.theme);
                     ctx.mark_config_dirty();
                     self.dirty |= DirtyFlags::SHELL_CHROME
+                        | DirtyFlags::DETAIL_CHROME
                         | DirtyFlags::TOOLBAR_STATE
                         | DirtyFlags::TABLE_PROJECTION
                         | DirtyFlags::TABLE_LAYOUT
-                        | DirtyFlags::TABLE_VIEWPORT;
+                        | DirtyFlags::TABLE_VIEWPORT
+                        | DirtyFlags::WS_SUBSCRIPTIONS;
                 }
             }
             ViewAction::TreemapTileHover(idx) => {
@@ -1211,7 +1353,7 @@ impl HyperliquidWalletWidget {
             }
             ViewAction::TreemapTileClick(idx) => {
                 if let Some(coin) = self.analytics.treemap_coin_at(idx) {
-                    self.config.active_tab = DomainTab::Positions;
+                    self.detail_tab = DomainTab::Positions;
                     self.config.positions_subtab = PositionsSubTab::Perps;
                     self.shell.sync_tab_search_value(
                         ctx.ui.window,
@@ -1219,14 +1361,14 @@ impl HyperliquidWalletWidget {
                         coin.as_str(),
                     );
                     self.warm.per_tab_search[DomainTab::Positions.index()] = coin;
-                    self.shell
-                        .set_active_tab(ctx.ui.window, DomainTab::Positions, &ctx.ui.theme);
                     ctx.mark_config_dirty();
                     self.dirty |= DirtyFlags::SHELL_CHROME
+                        | DirtyFlags::DETAIL_CHROME
                         | DirtyFlags::TOOLBAR_STATE
                         | DirtyFlags::TABLE_PROJECTION
                         | DirtyFlags::TABLE_LAYOUT
-                        | DirtyFlags::TABLE_VIEWPORT;
+                        | DirtyFlags::TABLE_VIEWPORT
+                        | DirtyFlags::WS_SUBSCRIPTIONS;
                 }
             }
             ViewAction::OpenManageModal => {
@@ -1527,7 +1669,6 @@ impl HyperliquidWalletWidget {
                             addr,
                             &book.document,
                             &self.engine,
-                            self.config.privacy_mode,
                             &ctx.host.language,
                         );
                     }
@@ -1645,6 +1786,111 @@ impl HyperliquidWalletWidget {
         }
     }
 
+    fn open_detail(&mut self, target: DetailTarget, ctx: &mut WidgetContext<'_>) {
+        self.preview_card.hide(ctx.ui.window);
+        self.cancel_preview_dwell();
+        self.modals.dismiss_alerts_popover(ctx.ui.window);
+        self.shell.dismiss_master_filter(ctx.ui.window);
+        self.master_table.cancel_drag(ctx.ui.window);
+        self.master_cards.cancel_drag(ctx.ui.window);
+
+        if self.detail_target.as_ref() == Some(&target) {
+            return;
+        }
+        let was_closed = self.detail_target.is_none();
+        self.detail_target = Some(target);
+        if was_closed {
+            self.pending_post_layout_sync = true;
+            ctx.ui.window.request_post_layout_sync();
+        }
+        self.focus_seq = self.focus_seq.saturating_add(1);
+        self.viewport = self.viewport_state.update(self.viewport.pane_width, true);
+        let book = self.address_book.snapshot();
+        self.sync_active_sub_accounts(&book.document);
+
+        self.table_hover_frozen = false;
+        self.table_sort_deferred = false;
+        self.scratch.set_hover_frozen(false, &[]);
+        self.table
+            .sync_hover_card(ctx.ui.window, &ctx.ui.theme, None, None);
+        self.analytics
+            .handle_hover_leave(ctx.ui.window, &ctx.ui.theme);
+
+        self.dirty |= DirtyFlags::SHELL_CHROME
+            | DirtyFlags::DETAIL_CHROME
+            | DirtyFlags::LEFT_LIST
+            | DirtyFlags::TOOLBAR_STATE
+            | DirtyFlags::TABLE_PROJECTION
+            | DirtyFlags::TABLE_LAYOUT
+            | DirtyFlags::TABLE_VIEWPORT
+            | DirtyFlags::CHART1_BASE
+            | DirtyFlags::CHART2_RISK
+            | DirtyFlags::CHART3_BASE
+            | DirtyFlags::CHART4_BASE
+            | DirtyFlags::FAULT_BANNERS
+            | DirtyFlags::WS_SUBSCRIPTIONS;
+    }
+
+    fn close_detail(&mut self, ctx: &mut WidgetContext<'_>) {
+        if self.detail_target.is_none() {
+            return;
+        }
+        self.detail_target = None;
+        self.pending_post_layout_sync = true;
+        ctx.ui.window.request_post_layout_sync();
+        self.focus_seq = self.focus_seq.saturating_add(1);
+        self.viewport = self.viewport_state.update(self.viewport.pane_width, false);
+        let book = self.address_book.snapshot();
+        self.sync_active_sub_accounts(&book.document);
+
+        self.table_hover_frozen = false;
+        self.table_sort_deferred = false;
+        self.scratch.set_hover_frozen(false, &[]);
+        self.table
+            .sync_hover_card(ctx.ui.window, &ctx.ui.theme, None, None);
+        self.analytics
+            .handle_hover_leave(ctx.ui.window, &ctx.ui.theme);
+        self.shell.dismiss_overflow(ctx.ui.window);
+
+        self.dirty |= DirtyFlags::SHELL_CHROME
+            | DirtyFlags::MASTER_PROJECTION
+            | DirtyFlags::FAULT_BANNERS
+            | DirtyFlags::WS_SUBSCRIPTIONS;
+    }
+
+    fn apply_reorder_in_band(
+        &mut self,
+        target: DetailTarget,
+        anchor: DetailTarget,
+        placement: ReorderPlacement,
+    ) {
+        match (target, anchor) {
+            (DetailTarget::Wallet { address: src }, DetailTarget::Wallet { address: anc }) => {
+                let _ = self
+                    .address_book
+                    .reorder_wallet_within_band(src, anc, placement);
+            }
+            (DetailTarget::Bundle(src), DetailTarget::Bundle(anc)) => {
+                let _ = self
+                    .address_book
+                    .reorder_bundle_within_band(&src, &anc, placement);
+            }
+            _ => {}
+        }
+    }
+
+    fn effective_analytics_series_mode(&self) -> AnalyticsSeriesMode {
+        if self
+            .detail_target
+            .as_ref()
+            .is_some_and(DetailTarget::is_bundle)
+        {
+            AnalyticsSeriesMode::CumulativePnl
+        } else {
+            self.config.analytics_series
+        }
+    }
+
     fn apply_role_notice(&mut self, role: HyperliquidUserRole, tr: &i18n::translate::Translate) {
         match role {
             HyperliquidUserRole::Agent { .. } => {
@@ -1671,28 +1917,6 @@ impl HyperliquidWalletWidget {
             .sync_alerts_popover(ctx.ui.window, &ctx.ui.theme, &self.config.alerts);
     }
 
-    fn apply_scope(&mut self, next_scope: ActiveScope, ctx: &mut WidgetContext<'_>) {
-        if self.config.scope == next_scope {
-            return;
-        }
-        self.config.scope = next_scope;
-        self.focus_seq = self.focus_seq.saturating_add(1);
-        ctx.mark_config_dirty();
-        self.dirty |= DirtyFlags::SIDEBAR_LIST
-            | DirtyFlags::TOOLBAR_STATE
-            | DirtyFlags::KPI_STRIP
-            | DirtyFlags::OVERVIEW_POOL
-            | DirtyFlags::TABLE_PROJECTION
-            | DirtyFlags::TABLE_LAYOUT
-            | DirtyFlags::TABLE_VIEWPORT
-            | DirtyFlags::CHART1_BASE
-            | DirtyFlags::CHART2_RISK
-            | DirtyFlags::CHART3_BASE
-            | DirtyFlags::CHART4_BASE
-            | DirtyFlags::FAULT_BANNERS
-            | DirtyFlags::WS_SUBSCRIPTIONS;
-    }
-
     fn open_or_sync_manage_modal(&mut self, ctx: &mut WidgetContext<'_>, now_ms: i64) {
         let book = self.address_book.snapshot();
         let slots = self.coordinator.slot_snapshot();
@@ -1708,6 +1932,25 @@ impl HyperliquidWalletWidget {
         );
     }
 
+    fn open_target_context_menu(
+        &self,
+        ctx: &mut WidgetContext<'_>,
+        target: DetailTarget,
+        pos: LogicalPoint,
+    ) {
+        match target {
+            DetailTarget::Bundle(bundle_id) => {
+                self.open_bundle_context_menu(ctx, bundle_id, pos);
+            }
+            DetailTarget::Wallet { address } => {
+                self.open_wallet_context_menu(ctx, address, pos);
+            }
+            DetailTarget::SubAccount { parent, sub } => {
+                self.open_sub_account_context_menu(ctx, parent, sub, pos);
+            }
+        }
+    }
+
     fn open_wallet_context_menu(
         &self,
         ctx: &mut WidgetContext<'_>,
@@ -1721,12 +1964,16 @@ impl HyperliquidWalletWidget {
         };
         let is_ws = entry.stream_mode == WalletStreamMode::RealtimeWs;
         let is_pinned = entry.pinned;
-        let has_subs = self
-            .engine
-            .state(address)
-            .is_some_and(|s| !s.sub_accounts.is_empty());
 
-        let mut items = vec![
+        let items = vec![
+            MenuEntry::Item(
+                MenuItem::new(
+                    "open",
+                    tr.text("widget.hyperliquid_wallet.overview.open_detail"),
+                )
+                .icon(IconName::ChevronRight),
+            ),
+            MenuEntry::Divider,
             MenuEntry::Item(
                 MenuItem::new(
                     if is_ws { "downgrade" } else { "upgrade" },
@@ -1757,63 +2004,54 @@ impl HyperliquidWalletWidget {
                     IconName::PinFill
                 }),
             ),
-        ];
-        if has_subs {
-            items.push(MenuEntry::Item(
+            MenuEntry::Divider,
+            MenuEntry::Item(
                 MenuItem::new(
-                    "merge",
-                    tr.text("widget.hyperliquid_wallet.context.merge_subaccounts"),
+                    "copy",
+                    tr.text("widget.hyperliquid_wallet.context.copy_address"),
                 )
-                .icon(IconName::Layers),
-            ));
-        }
-        items.push(MenuEntry::Divider);
-        items.push(MenuEntry::Item(
-            MenuItem::new(
-                "copy",
-                tr.text("widget.hyperliquid_wallet.context.copy_address"),
-            )
-            .icon(IconName::Copy),
-        ));
-        items.push(MenuEntry::Item(
-            MenuItem::new(
-                "explorer",
-                tr.text("widget.hyperliquid_wallet.context.open_explorer"),
-            )
-            .icon(IconName::ExternalLink),
-        ));
-        items.push(MenuEntry::Item(
-            MenuItem::new(
-                "retry",
-                tr.text("widget.hyperliquid_wallet.context.retry_wallet"),
-            )
-            .icon(IconName::Refresh),
-        ));
-        items.push(MenuEntry::Divider);
-        items.push(MenuEntry::Item(
-            MenuItem::new(
-                "edit",
-                tr.text("widget.hyperliquid_wallet.context.edit_wallet"),
-            )
-            .icon(IconName::PencilSimpleLine),
-        ));
-        items.push(MenuEntry::Item(
-            MenuItem::new(
-                "delete",
-                tr.text("widget.hyperliquid_wallet.context.delete_wallet"),
-            )
-            .icon(IconName::Trash)
-            .danger(true),
-        ));
+                .icon(IconName::Copy),
+            ),
+            MenuEntry::Item(
+                MenuItem::new(
+                    "explorer",
+                    tr.text("widget.hyperliquid_wallet.context.open_explorer"),
+                )
+                .icon(IconName::ExternalLink),
+            ),
+            MenuEntry::Item(
+                MenuItem::new(
+                    "retry",
+                    tr.text("widget.hyperliquid_wallet.context.retry_wallet"),
+                )
+                .icon(IconName::Refresh),
+            ),
+            MenuEntry::Divider,
+            MenuEntry::Item(
+                MenuItem::new(
+                    "edit",
+                    tr.text("widget.hyperliquid_wallet.context.edit_wallet"),
+                )
+                .icon(IconName::PencilSimpleLine),
+            ),
+            MenuEntry::Item(
+                MenuItem::new(
+                    "delete",
+                    tr.text("widget.hyperliquid_wallet.context.delete_wallet"),
+                )
+                .icon(IconName::Trash)
+                .danger(true),
+            ),
+        ];
 
         let actions = Rc::clone(&self.actions);
         let dispatcher = ctx.host.dispatcher.clone();
         ContextMenu::new(items).open_at(&mut ctx.ui, pos, move |id| {
             let act = match id.as_str() {
+                "open" => ViewAction::OpenDetail(DetailTarget::Wallet { address }),
                 "upgrade" => ViewAction::RequestUpgradeWs(address),
                 "downgrade" => ViewAction::RequestDowngradeRest(address),
                 "pin" => ViewAction::TogglePinWallet(address),
-                "merge" => ViewAction::ToggleMergeSubAccounts(address),
                 "copy" => ViewAction::ContextCopyAddress(address),
                 "explorer" => ViewAction::ContextOpenAddressExplorer(address),
                 "retry" => ViewAction::RetryWallet(address),
@@ -1841,11 +2079,19 @@ impl HyperliquidWalletWidget {
         let items = vec![
             MenuEntry::Item(
                 MenuItem::new(
+                    "open",
+                    tr.text("widget.hyperliquid_wallet.overview.open_detail"),
+                )
+                .icon(IconName::ChevronRight),
+            ),
+            MenuEntry::Divider,
+            MenuEntry::Item(
+                MenuItem::new(
                     "pin",
                     if is_pinned {
-                        tr.text("widget.hyperliquid_wallet.sidebar.unpin")
+                        tr.text("widget.hyperliquid_wallet.context.unpin_wallet")
                     } else {
-                        tr.text("widget.hyperliquid_wallet.sidebar.pin")
+                        tr.text("widget.hyperliquid_wallet.context.pin_wallet")
                     },
                 )
                 .icon(if is_pinned {
@@ -1871,9 +2117,63 @@ impl HyperliquidWalletWidget {
         let dispatcher = ctx.host.dispatcher.clone();
         ContextMenu::new(items).open_at(&mut ctx.ui, pos, move |id| {
             let act = match id.as_str() {
+                "open" => ViewAction::OpenDetail(DetailTarget::Bundle(bundle_id.clone())),
                 "pin" => ViewAction::TogglePinBundle(bundle_id.clone()),
                 "edit" => ViewAction::OpenManageModalEditBundle(bundle_id.clone()),
                 "delete" => ViewAction::RequestDeleteBundle(bundle_id.clone()),
+                _ => return,
+            };
+            push_action(&actions, &dispatcher, act);
+        });
+    }
+
+    fn open_sub_account_context_menu(
+        &self,
+        ctx: &mut WidgetContext<'_>,
+        parent: EvmAddress,
+        sub: EvmAddress,
+        pos: LogicalPoint,
+    ) {
+        let tr = ctx.host.language.translate();
+        let items = vec![
+            MenuEntry::Item(
+                MenuItem::new(
+                    "open",
+                    tr.text("widget.hyperliquid_wallet.overview.open_detail"),
+                )
+                .icon(IconName::ChevronRight),
+            ),
+            MenuEntry::Divider,
+            MenuEntry::Item(
+                MenuItem::new(
+                    "copy",
+                    tr.text("widget.hyperliquid_wallet.context.copy_address"),
+                )
+                .icon(IconName::Copy),
+            ),
+            MenuEntry::Item(
+                MenuItem::new(
+                    "explorer",
+                    tr.text("widget.hyperliquid_wallet.context.open_explorer"),
+                )
+                .icon(IconName::ExternalLink),
+            ),
+            MenuEntry::Item(
+                MenuItem::new(
+                    "retry",
+                    tr.text("widget.hyperliquid_wallet.context.retry_wallet"),
+                )
+                .icon(IconName::Refresh),
+            ),
+        ];
+        let actions = Rc::clone(&self.actions);
+        let dispatcher = ctx.host.dispatcher.clone();
+        ContextMenu::new(items).open_at(&mut ctx.ui, pos, move |id| {
+            let act = match id.as_str() {
+                "open" => ViewAction::OpenDetail(DetailTarget::SubAccount { parent, sub }),
+                "copy" => ViewAction::ContextCopyAddress(sub),
+                "explorer" => ViewAction::ContextOpenAddressExplorer(sub),
+                "retry" => ViewAction::RetryTarget(DetailTarget::SubAccount { parent, sub }),
                 _ => return,
             };
             push_action(&actions, &dispatcher, act);
@@ -1914,7 +2214,7 @@ impl HyperliquidWalletWidget {
                 )
                 .icon(IconName::Filter),
             ));
-            if !self.warm.per_tab_search[self.config.active_tab.index()].is_empty() {
+            if !self.warm.per_tab_search[self.detail_tab.index()].is_empty() {
                 items.push(MenuEntry::Item(
                     MenuItem::new(
                         "clear_filter",
@@ -1999,27 +2299,6 @@ impl HyperliquidWalletWidget {
         });
     }
 
-    fn sync_pending_wallet_history(&mut self) {
-        if !self.pending_hist_sync {
-            return;
-        }
-        self.pending_hist_sync = false;
-        let mut updates: Vec<(EvmAddress, u64)> = Vec::new();
-        self.coordinator.read_state(|s| {
-            for (&addr, &hrev) in &s.wallet_hist_revs {
-                if self.last_wallet_hist_revs.get(&addr).copied() != Some(hrev)
-                    && let Some(st) = s.wallets.get(&addr)
-                {
-                    self.engine.update_wallet_history_from(st);
-                    updates.push((addr, hrev));
-                }
-            }
-        });
-        for (addr, hrev) in updates {
-            self.last_wallet_hist_revs.insert(addr, hrev);
-        }
-    }
-
     fn flush_dirty(&mut self, ctx: &mut WidgetContext<'_>) {
         if self.dirty.is_empty() {
             return;
@@ -2031,7 +2310,8 @@ impl HyperliquidWalletWidget {
             let new_events = std::mem::take(&mut self.pending_live_feed_events);
             if self.live_feed_incremental_valid
                 && !new_events.is_empty()
-                && self.config.active_tab == DomainTab::Activity
+                && let Some(target) = self.detail_target.as_ref()
+                && self.detail_tab == DomainTab::Activity
                 && self.config.activity_subtab == ActivitySubTab::LiveFeed
             {
                 let book_snap = self.address_book.snapshot();
@@ -2040,25 +2320,20 @@ impl HyperliquidWalletWidget {
                     let new_rows = build_live_feed_rows_from_events(
                         &new_events,
                         LiveFeedProjectionCtx {
-                            scope: &self.config.scope,
+                            target,
                             book,
                             engine: &self.engine,
                             feed_category: self.warm.feed_category_filter,
-                            privacy: self.config.privacy_mode,
                             tz: self.last_tz,
                             tr: ctx.host.language.translate(),
                         },
                         &mut self.scratch,
                     );
                     if !new_rows.is_empty() {
-                        let sort =
-                            self.config
-                                .sort_prefs
-                                .get(TableKind::Fills)
-                                .unwrap_or(SortSpec {
-                                    column: default_sort_column(TableKind::Fills),
-                                    direction: SortDirection::Desc,
-                                });
+                        let sort = SortSpec {
+                            column: default_sort_column(TableKind::LiveFeed),
+                            direction: SortDirection::Desc,
+                        };
                         let q = self.warm.per_tab_search[DomainTab::Activity.index()].clone();
                         self.table.prepend_live_feed_rows(
                             new_rows,
@@ -2083,127 +2358,6 @@ impl HyperliquidWalletWidget {
             dirty = DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
         }
 
-        if dirty == DirtyFlags::PRIVACY_ONLY {
-            let book_snap = self.address_book.snapshot();
-            let book = &book_snap.document;
-            if book.wallets.is_empty() {
-                return;
-            }
-            let agg = self
-                .engine
-                .compute_scope_aggregate(&self.config.scope, book);
-            self.shell.sync_sidebar_privacy(
-                ctx.ui.window,
-                self.viewport.sidebar_visible,
-                self.config.privacy_mode,
-            );
-            self.shell.sync_kpi_privacy(
-                ctx.ui.window,
-                agg,
-                self.config.privacy_mode,
-                &ctx.host.language,
-            );
-            match self.config.active_tab {
-                DomainTab::Overview => {
-                    self.overview.sync_privacy(
-                        ctx.ui.window,
-                        self.config.scope.is_single_wallet(),
-                        self.config.overview_view_mode,
-                        self.config.privacy_mode,
-                        &self.overview_rows_cache,
-                        &self.single_top_positions_cache,
-                    );
-                }
-                DomainTab::Analytics => {
-                    let an_in = AnalyticsSyncInput {
-                        is_single_wallet: self.config.scope.is_single_wallet(),
-                        series_mode: self.config.analytics_series,
-                        show_drawdown: self.config.analytics_show_drawdown,
-                        width_tier: self.viewport.width_tier,
-                        privacy: self.config.privacy_mode,
-                        output: &self.analytics_cache,
-                        exposure: &self.exposure_cache,
-                        wallet_rows: &self.overview_rows_cache,
-                        tz: self.last_tz,
-                        lang: &ctx.host.language,
-                    };
-                    self.analytics.sync_all(&mut ctx.ui, &an_in);
-                }
-                DomainTab::Positions | DomainTab::Orders | DomainTab::Activity => {
-                    let now_ms = self.clock.now_ms();
-                    let now_s = ctx.ui.window.clock_s();
-                    let kind = active_table_kind(
-                        self.config.active_tab,
-                        self.config.positions_subtab,
-                        self.config.orders_subtab,
-                        self.config.activity_subtab,
-                    )
-                    .unwrap_or(TableKind::Perps);
-                    let activity_slice = self.activity_cache.make_contiguous();
-                    let (rows, staking, empty_key) = build_table_rows(
-                        self.config.active_tab,
-                        self.config.positions_subtab,
-                        self.config.orders_subtab,
-                        self.config.activity_subtab,
-                        &self.config.scope,
-                        book,
-                        &self.engine,
-                        activity_slice,
-                        self.warm.dex_filter.as_deref(),
-                        self.config.dust_filter,
-                        self.warm.feed_category_filter,
-                        self.config.privacy_mode,
-                        now_ms,
-                        self.last_tz,
-                        ctx.host.language.translate(),
-                        &mut self.scratch,
-                    );
-                    self.table
-                        .sync_staking_summary(ctx.ui.window, &ctx.ui.theme, &staking);
-                    let sort = self.config.sort_prefs.get(kind).unwrap_or(SortSpec {
-                        column: default_sort_column(kind),
-                        direction: SortDirection::Desc,
-                    });
-                    let q = self.warm.per_tab_search[self.config.active_tab.index()].clone();
-                    self.table.update_values_preserving_order(
-                        rows,
-                        sort,
-                        q.as_str(),
-                        false,
-                        &mut self.scratch,
-                    );
-                    self.table.sync_viewport_and_rows(
-                        &mut ctx.ui,
-                        self.engine.flash_mut(),
-                        self.viewport.width_tier,
-                        empty_key,
-                        now_s,
-                        &ctx.host.language,
-                    );
-                    self.live_feed_incremental_valid = self.config.active_tab
-                        == DomainTab::Activity
-                        && self.config.activity_subtab == ActivitySubTab::LiveFeed;
-                }
-            }
-            return;
-        }
-
-        if dirty.contains(DirtyFlags::PRIVACY_ONLY) {
-            dirty.remove(DirtyFlags::PRIVACY_ONLY);
-            dirty |= DirtyFlags::SIDEBAR_VALUES | DirtyFlags::KPI_STRIP;
-            match self.config.active_tab {
-                DomainTab::Overview => dirty |= DirtyFlags::OVERVIEW_POOL,
-                DomainTab::Positions | DomainTab::Orders | DomainTab::Activity => {
-                    dirty |= DirtyFlags::TABLE_VALUES;
-                }
-                DomainTab::Analytics => {
-                    dirty |= DirtyFlags::CHART1_BASE
-                        | DirtyFlags::CHART2_RISK
-                        | DirtyFlags::CHART3_BASE
-                        | DirtyFlags::CHART4_BASE;
-                }
-            }
-        }
         if dirty.contains(DirtyFlags::LIVE_FEED_APPEND) {
             dirty.remove(DirtyFlags::LIVE_FEED_APPEND);
             self.pending_live_feed_events.clear();
@@ -2218,16 +2372,10 @@ impl HyperliquidWalletWidget {
 
         let now_ms = self.clock.now_ms();
         let now_s = ctx.ui.window.clock_s();
+        let reduce_motion = ctx.ui.window.reduce_motion() || ctx.ui.theme.config.reduce_motion;
         let book_snap = self.address_book.snapshot();
         let book = &book_snap.document;
-        let need_slot_snap = dirty.intersects(
-            DirtyFlags::SHELL_CHROME
-                | DirtyFlags::TOOLBAR_STATE
-                | DirtyFlags::SIDEBAR_LIST
-                | DirtyFlags::SIDEBAR_VALUES
-                | DirtyFlags::KPI_STRIP
-                | DirtyFlags::MODAL_SYNC,
-        );
+        let need_slot_snap = dirty.contains(DirtyFlags::MODAL_SYNC);
         let slot_snap = if need_slot_snap {
             self.coordinator.slot_snapshot()
         } else {
@@ -2236,34 +2384,18 @@ impl HyperliquidWalletWidget {
         let coord = Arc::clone(&self.coordinator);
         let stream_fn = |addr: EvmAddress| coord.effective_stream_status(addr);
 
-        let dex_options = if dirty.intersects(DirtyFlags::SHELL_CHROME | DirtyFlags::TOOLBAR_STATE)
-        {
-            self.engine.collect_scope_dexes(&self.config.scope, book)
+        let dex_options = if dirty.intersects(
+            DirtyFlags::SHELL_CHROME | DirtyFlags::DETAIL_CHROME | DirtyFlags::TOOLBAR_STATE,
+        ) {
+            self.detail_target
+                .as_ref()
+                .map(|t| self.engine.collect_target_dexes(t, book))
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
-        let agg = if dirty.intersects(
-            DirtyFlags::SHELL_CHROME
-                | DirtyFlags::TOOLBAR_STATE
-                | DirtyFlags::SIDEBAR_LIST
-                | DirtyFlags::SIDEBAR_VALUES
-                | DirtyFlags::KPI_STRIP,
-        ) {
-            self.engine
-                .compute_scope_aggregate(&self.config.scope, book)
-        } else {
-            Default::default()
-        };
-        let focused_addr = self.config.scope.focused_wallet();
-        let focused_wallet_state = focused_addr.and_then(|a| self.engine.state(a));
-        let focused_stream = if dirty.intersects(DirtyFlags::KPI_STRIP | DirtyFlags::FAULT_BANNERS)
-        {
-            focused_addr.map(stream_fn)
-        } else {
-            None
-        };
-        let venue_loaded = self.coordinator.is_venue_loaded();
 
+        let venue_loaded = self.coordinator.is_venue_loaded();
         let (failed_wallet_count, focused_first_fault) =
             if dirty.contains(DirtyFlags::FAULT_BANNERS) {
                 let mut count = 0usize;
@@ -2276,13 +2408,18 @@ impl HyperliquidWalletWidget {
                         count += 1;
                     }
                 }
-                let first_fault = focused_wallet_state.and_then(|st| {
-                    st.faults
-                        .failed_endpoints()
-                        .into_iter()
-                        .next()
-                        .map(|(k, err)| (SmolStr::new_static(k.display_name()), err))
-                });
+                let first_fault = self
+                    .detail_target
+                    .as_ref()
+                    .and_then(DetailTarget::ws_target_addr)
+                    .and_then(|a| self.engine.state(a))
+                    .and_then(|st| {
+                        st.faults
+                            .failed_endpoints()
+                            .into_iter()
+                            .next()
+                            .map(|(k, err)| (SmolStr::new_static(k.display_name()), err))
+                    });
                 (count, first_fault)
             } else {
                 (0, None)
@@ -2291,43 +2428,27 @@ impl HyperliquidWalletWidget {
         let shell_input = ShellSyncInput {
             config: &self.config,
             book,
+            book_gen: book_snap.generation,
             engine: &self.engine,
-            agg,
-            focused_wallet_state,
-            focused_stream: focused_stream.as_ref(),
-            stream_lookup: &stream_fn,
-            slot_snapshot: &slot_snap,
+            detail_target: self.detail_target.as_ref(),
+            detail_tab: self.detail_tab,
+            expanded_sub_wallets: &self.expanded_sub_wallets,
             viewport: self.viewport,
-            sidebar_search: self.warm.sidebar_search.as_str(),
-            tag_filter: self.warm.tag_filter.as_deref(),
+            master_search: self.warm.master_search.as_str(),
             dex_filter: self.warm.dex_filter.as_deref(),
             dex_options: &dex_options,
-            coin_search: self.warm.per_tab_search[self.config.active_tab.index()].as_str(),
+            coin_search: self.warm.per_tab_search[self.detail_tab.index()].as_str(),
             feed_category: self.warm.feed_category_filter,
-            expanded_subs: &self.warm.expanded_subaccounts,
             venue_loaded,
             failed_wallet_count,
             focused_first_fault,
-            now_ms,
             lang: &ctx.host.language,
         };
 
-        if dirty.contains(DirtyFlags::SHELL_CHROME) {
-            self.shell.sync_shell_visibility(&mut ctx.ui, &shell_input);
-        } else if dirty.contains(DirtyFlags::TOOLBAR_STATE) {
-            self.shell.sync_toolbar_state(&mut ctx.ui, &shell_input);
-        }
-
-        if dirty.contains(DirtyFlags::SIDEBAR_LIST) {
-            self.shell.sync_sidebar_list(&mut ctx.ui, &shell_input);
-        } else if dirty.contains(DirtyFlags::SIDEBAR_VALUES) {
-            self.shell
-                .sync_sidebar_values(ctx.ui.window, &ctx.ui.theme, &shell_input);
-        }
-
-        if dirty.contains(DirtyFlags::KPI_STRIP) {
-            self.shell
-                .sync_kpi_strip(ctx.ui.window, &ctx.ui.theme, &shell_input);
+        if dirty.intersects(
+            DirtyFlags::SHELL_CHROME | DirtyFlags::DETAIL_CHROME | DirtyFlags::TOOLBAR_STATE,
+        ) {
+            self.shell.sync_layout_and_chrome(&mut ctx.ui, &shell_input);
         }
 
         if dirty.contains(DirtyFlags::FAULT_BANNERS) {
@@ -2335,206 +2456,268 @@ impl HyperliquidWalletWidget {
                 .sync_fault_banners(ctx.ui.window, &ctx.ui.theme, &shell_input);
         }
 
-        if !book.wallets.is_empty() {
-            match self.config.active_tab {
-                DomainTab::Overview if dirty.contains(DirtyFlags::OVERVIEW_POOL) => {
-                    self.overview_rows_cache = self.engine.collect_overview_rows(
-                        &self.config.scope,
-                        book,
-                        self.warm.tag_filter.as_deref(),
-                    );
-                    match self.overview_sort_mode {
-                        1 => self.overview_rows_cache.sort_by(|a, b| {
-                            b.metrics.total_equity.total_cmp(&a.metrics.total_equity)
-                        }),
-                        2 => self
-                            .overview_rows_cache
-                            .sort_by(|a, b| b.metrics.total_upnl.total_cmp(&a.metrics.total_upnl)),
-                        3 => self.overview_rows_cache.sort_by(|a, b| {
-                            b.metrics
-                                .margin_usage_pct
-                                .total_cmp(&a.metrics.margin_usage_pct)
-                        }),
-                        _ => {}
-                    }
-                    let single_equity = if self.config.scope.is_single_wallet() {
-                        self.recompute_analytics_cache(book, now_ms);
-                        self.analytics_cache.equity_series.as_slice()
-                    } else {
-                        &[]
-                    };
-                    let single_positions = if self.config.scope.is_single_wallet() {
-                        let mut p = self
-                            .engine
-                            .collect_perp_rows(&self.config.scope, book, None);
-                        p.sort_by(|a, b| b.notional_usd.total_cmp(&a.notional_usd));
-                        p
-                    } else {
-                        Vec::new()
-                    };
-                    self.single_top_positions_cache = single_positions;
-                    let ov_in = OverviewSyncInput {
-                        is_single_wallet: self.config.scope.is_single_wallet(),
-                        view_mode: self.config.overview_view_mode,
-                        width_tier: self.viewport.width_tier,
-                        privacy: self.config.privacy_mode,
-                        rows: &self.overview_rows_cache,
-                        stream_lookup: &stream_fn,
-                        single_equity_series: single_equity,
-                        single_top_positions: &self.single_top_positions_cache,
-                        sort_col: self.overview_sort_mode,
-                        sort_dir: SortDirection::Desc,
-                        now_ms,
-                        now_s,
-                        tz: self.last_tz,
-                        lang: &ctx.host.language,
-                    };
-                    self.overview
-                        .sync(&mut ctx.ui, self.engine.flash_mut(), &ov_in);
-                }
-                DomainTab::Positions | DomainTab::Orders | DomainTab::Activity => {
-                    let full_proj = dirty.contains(DirtyFlags::TABLE_PROJECTION);
-                    let values_only = !full_proj && dirty.contains(DirtyFlags::TABLE_VALUES);
-                    let need_layout = dirty.contains(DirtyFlags::TABLE_LAYOUT);
-                    let need_vp =
-                        dirty.contains(DirtyFlags::TABLE_VIEWPORT) || full_proj || values_only;
-                    let allow_resort = std::mem::take(&mut self.table_values_may_resort);
+        if self.detail_target.is_none() {
+            let need_proj = dirty.contains(DirtyFlags::MASTER_PROJECTION);
+            let need_vp = dirty.contains(DirtyFlags::MASTER_VIEWPORT);
+            if !book.wallets.is_empty() && (need_proj || need_vp) {
+                let show_cards = self.config.overview_view_mode == OverviewViewMode::Cards;
+                self.master_table.set_visible(ctx.ui.window, !show_cards);
+                self.master_cards.set_visible(ctx.ui.window, show_cards);
 
-                    if full_proj || values_only || need_layout || need_vp {
-                        let kind = active_table_kind(
-                            self.config.active_tab,
-                            self.config.positions_subtab,
-                            self.config.orders_subtab,
-                            self.config.activity_subtab,
-                        )
-                        .unwrap_or(TableKind::Perps);
-                        let mut empty_key = "widget.hyperliquid_wallet.empty.no_positions";
-                        if full_proj || values_only {
-                            let needs_hist = matches!(
-                                (
-                                    self.config.active_tab,
-                                    self.config.orders_subtab,
-                                    self.config.activity_subtab,
-                                ),
-                                (DomainTab::Orders, OrdersSubTab::HistoricalOrders, _)
-                                    | (
-                                        DomainTab::Activity,
-                                        _,
-                                        ActivitySubTab::Fills
-                                            | ActivitySubTab::Funding
-                                            | ActivitySubTab::Ledger,
-                                    )
-                            );
-                            if needs_hist {
-                                self.sync_pending_wallet_history();
-                            }
-                            let activity_slice = self.activity_cache.make_contiguous();
-                            let (rows, staking, ekey) = build_table_rows(
-                                self.config.active_tab,
+                if !self.pending_post_layout_sync {
+                    if need_proj {
+                        self.master_data_rev = self.master_data_rev.wrapping_add(1);
+                    }
+                    let mode_sub_diff = self.last_master_proj_cards != Some(show_cards)
+                        && !self.expanded_sub_wallets.is_empty();
+                    if need_proj || self.last_master_proj_cards.is_none() || mode_sub_diff {
+                        self.last_master_proj_cards = Some(show_cards);
+                        self.master_proj_rev = self.master_proj_rev.wrapping_add(1);
+                        self.engine.project_master(
+                            &MasterProjectionQuery {
+                                book,
+                                sort_col: self.config.master_sort_column,
+                                sort_dir: self.config.master_sort_dir,
+                                tag_filter: self.config.master_tag_filter.as_deref(),
+                                search_query: self.warm.master_search.as_str(),
+                                bundles_collapsed: self.config.bundles_collapsed,
+                                wallets_collapsed: self.config.wallets_collapsed,
+                                expanded_subs: (!show_cards).then_some(&self.expanded_sub_wallets),
+                                include_section_headers: true,
+                            },
+                            &mut self.master_projection,
+                        );
+                    }
+
+                    if show_cards {
+                        let can_reorder = self.config.master_sort_column.is_none()
+                            && self.config.master_tag_filter.is_none()
+                            && self.warm.master_search.trim().is_empty();
+                        self.master_cards.sync(
+                            &mut ctx.ui,
+                            MasterCardsSyncInput {
+                                book,
+                                engine: &mut self.engine,
+                                projection: &self.master_projection,
+                                proj_rev: self.master_proj_rev,
+                                data_rev: self.master_data_rev,
+                                can_reorder_manual: can_reorder,
+                                stream_lookup: &stream_fn,
+                                now_ms,
+                                now_s,
+                                reduce_motion,
+                                scroll_y: self.warm.master_scroll_y,
+                                stage_size: self.body_size,
+                                lang: &ctx.host.language,
+                            },
+                        );
+                    } else {
+                        self.master_table.sync(
+                            &mut ctx.ui,
+                            MasterTableSyncInput {
+                                book,
+                                engine: &mut self.engine,
+                                projection: &self.master_projection,
+                                proj_rev: self.master_proj_rev,
+                                data_rev: self.master_data_rev,
+                                sort_col: self.config.master_sort_column,
+                                sort_dir: self.config.master_sort_dir,
+                                tier: self.viewport.master_table_tier,
+                                stream_lookup: &stream_fn,
+                                now_ms,
+                                now_s,
+                                reduce_motion,
+                                scroll_y: self.warm.master_scroll_y,
+                                lang: &ctx.host.language,
+                            },
+                        );
+                    }
+                    if need_proj {
+                        self.preview_card.refresh_if_visible(
+                            ctx.ui.window,
+                            &ctx.ui.theme,
+                            book,
+                            &self.engine,
+                            ctx.host.language.translate(),
+                        );
+                    }
+                }
+            }
+        } else if let Some(target) = self.detail_target.clone() {
+            let left_vis = self.viewport.left_list_visible;
+            self.left_list.set_visible(ctx.ui.window, left_vis);
+            if left_vis && !self.pending_post_layout_sync && dirty.contains(DirtyFlags::LEFT_LIST) {
+                if self.left_list_proj_dirty {
+                    self.left_list_proj_dirty = false;
+                    self.left_list_proj_rev = self.left_list_proj_rev.wrapping_add(1);
+                    self.left_list_data_rev = self.left_list_data_rev.wrapping_add(1);
+                    self.engine.project_master(
+                        &MasterProjectionQuery {
+                            book,
+                            sort_col: None,
+                            sort_dir: SortDirection::Desc,
+                            tag_filter: None,
+                            search_query: self.warm.left_list_search.as_str(),
+                            bundles_collapsed: self.config.bundles_collapsed,
+                            wallets_collapsed: self.config.wallets_collapsed,
+                            expanded_subs: Some(&self.expanded_sub_wallets),
+                            include_section_headers: true,
+                        },
+                        &mut self.left_list_projection,
+                    );
+                }
+                self.left_list.sync(
+                    &mut ctx.ui,
+                    LeftListSyncInput {
+                        book,
+                        engine: &self.engine,
+                        projection: &self.left_list_projection,
+                        proj_rev: self.left_list_proj_rev,
+                        data_rev: self.left_list_data_rev,
+                        active_target: Some(&target),
+                        search_query: self.warm.left_list_search.as_str(),
+                        stream_lookup: &stream_fn,
+                        now_ms,
+                        scroll_y: self.warm.left_list_scroll_y,
+                        lang: &ctx.host.language,
+                    },
+                );
+            }
+
+            let is_empty_bundle = matches!(
+                &target,
+                DetailTarget::Bundle(bid) if book.bundle(bid).is_some_and(|b| b.members.is_empty())
+            );
+            if !is_empty_bundle {
+                match self.detail_tab {
+                    DomainTab::Positions | DomainTab::Orders | DomainTab::Activity => {
+                        let full_proj = dirty.contains(DirtyFlags::TABLE_PROJECTION);
+                        let values_only = !full_proj && dirty.contains(DirtyFlags::TABLE_VALUES);
+                        let need_layout = dirty.contains(DirtyFlags::TABLE_LAYOUT);
+                        let need_vp =
+                            dirty.contains(DirtyFlags::TABLE_VIEWPORT) || full_proj || values_only;
+                        let allow_resort = std::mem::take(&mut self.table_values_may_resort);
+
+                        if full_proj || values_only || need_layout || need_vp {
+                            let kind = active_table_kind(
+                                self.detail_tab,
                                 self.config.positions_subtab,
                                 self.config.orders_subtab,
                                 self.config.activity_subtab,
-                                &self.config.scope,
-                                book,
-                                &self.engine,
-                                activity_slice,
-                                self.warm.dex_filter.as_deref(),
-                                self.config.dust_filter,
-                                self.warm.feed_category_filter,
-                                self.config.privacy_mode,
-                                now_ms,
-                                self.last_tz,
-                                ctx.host.language.translate(),
-                                &mut self.scratch,
-                            );
-                            empty_key = ekey;
-                            self.table
-                                .sync_staking_summary(ctx.ui.window, &ctx.ui.theme, &staking);
-                            let sort = self.config.sort_prefs.get(kind).unwrap_or(SortSpec {
-                                column: default_sort_column(kind),
-                                direction: SortDirection::Desc,
-                            });
-                            let q =
-                                self.warm.per_tab_search[self.config.active_tab.index()].clone();
-                            if full_proj {
-                                bump_counter(|c| c.full_projections += 1);
-                                let cols = table_columns(
-                                    self.config.active_tab,
-                                    self.config.positions_subtab,
-                                    self.config.orders_subtab,
-                                    self.config.activity_subtab,
-                                    !self.config.scope.is_single_wallet(),
-                                );
-                                self.table.set_data_and_project(
+                            )
+                            .unwrap_or(TableKind::Perps);
+                            let mut empty_key = "widget.hyperliquid_wallet.empty.no_positions";
+                            if full_proj || values_only {
+                                let activity_slice = self.activity_cache.make_contiguous();
+                                let (rows, staking, ekey) = self.coordinator.read_state(|s| {
+                                    build_table_rows(
+                                        BuildTableRowsInput {
+                                            tab: self.detail_tab,
+                                            pos_sub: self.config.positions_subtab,
+                                            ord_sub: self.config.orders_subtab,
+                                            act_sub: self.config.activity_subtab,
+                                            target: &target,
+                                            book,
+                                            engine: &self.engine,
+                                            histories: &s.wallet_histories,
+                                            activity_ring: activity_slice,
+                                            dex_filter: self.warm.dex_filter.as_deref(),
+                                            dust: self.config.dust_filter,
+                                            feed_category: self.warm.feed_category_filter,
+                                            now_ms,
+                                            tz: self.last_tz,
+                                            tr: ctx.host.language.translate(),
+                                        },
+                                        &mut self.scratch,
+                                    )
+                                });
+                                empty_key = ekey;
+                                self.table.sync_staking_summary(
                                     ctx.ui.window,
-                                    kind,
-                                    cols,
-                                    rows,
-                                    sort,
-                                    q.as_str(),
-                                    &mut self.scratch,
+                                    &ctx.ui.theme,
+                                    &staking,
                                 );
-                                self.live_feed_incremental_valid = self.config.active_tab
-                                    == DomainTab::Activity
-                                    && self.config.activity_subtab == ActivitySubTab::LiveFeed;
-                            } else {
-                                self.table.update_values_preserving_order(
-                                    rows,
-                                    sort,
-                                    q.as_str(),
-                                    allow_resort,
-                                    &mut self.scratch,
+                                let sort = self.config.sort_prefs.get(kind).unwrap_or(SortSpec {
+                                    column: default_sort_column(kind),
+                                    direction: SortDirection::Desc,
+                                });
+                                let q = self.warm.per_tab_search[self.detail_tab.index()].clone();
+                                if full_proj {
+                                    bump_counter(|c| c.full_projections += 1);
+                                    let cols = table_columns(
+                                        self.detail_tab,
+                                        self.config.positions_subtab,
+                                        self.config.orders_subtab,
+                                        self.config.activity_subtab,
+                                        !target.is_single_account(),
+                                    );
+                                    self.table.set_data_and_project(
+                                        ctx.ui.window,
+                                        kind,
+                                        cols,
+                                        rows,
+                                        sort,
+                                        q.as_str(),
+                                        &mut self.scratch,
+                                    );
+                                    self.live_feed_incremental_valid = self.detail_tab
+                                        == DomainTab::Activity
+                                        && self.config.activity_subtab == ActivitySubTab::LiveFeed;
+                                } else {
+                                    self.table.update_values_preserving_order(
+                                        rows,
+                                        sort,
+                                        q.as_str(),
+                                        allow_resort,
+                                        &mut self.scratch,
+                                    );
+                                }
+                            }
+                            if need_layout || full_proj {
+                                self.table.sync_layout_and_header(
+                                    &mut ctx.ui,
+                                    self.viewport.width_tier,
+                                    &ctx.host.language,
+                                    !need_vp,
+                                );
+                            }
+                            if need_vp {
+                                self.table.sync_viewport_and_rows(
+                                    &mut ctx.ui,
+                                    self.engine.flash_mut(),
+                                    self.viewport.width_tier,
+                                    empty_key,
+                                    now_s,
+                                    &ctx.host.language,
                                 );
                             }
                         }
-                        if need_layout || full_proj {
-                            self.table.sync_layout_and_header(
-                                &mut ctx.ui,
-                                self.viewport.width_tier,
-                                &ctx.host.language,
-                            );
-                        }
-                        if need_vp || need_layout {
-                            self.table.sync_viewport_and_rows(
-                                &mut ctx.ui,
-                                self.engine.flash_mut(),
-                                self.viewport.width_tier,
-                                empty_key,
-                                now_s,
-                                &ctx.host.language,
-                            );
-                        }
                     }
+                    DomainTab::Analytics
+                        if dirty.intersects(
+                            DirtyFlags::CHART1_BASE
+                                | DirtyFlags::CHART2_RISK
+                                | DirtyFlags::CHART3_BASE
+                                | DirtyFlags::CHART4_BASE,
+                        ) =>
+                    {
+                        self.recompute_analytics_cache(&target, book, now_ms);
+                        let series_mode = self.effective_analytics_series_mode();
+                        let an_in = AnalyticsSyncInput {
+                            is_single_wallet: target.is_single_account(),
+                            series_mode,
+                            show_drawdown: self.config.analytics_show_drawdown,
+                            width_tier: self.viewport.width_tier,
+                            output: &self.analytics_cache,
+                            exposure: &self.exposure_cache,
+                            wallet_rows: &self.bundle_compare_cache,
+                            tz: self.last_tz,
+                            lang: &ctx.host.language,
+                        };
+                        self.analytics.sync_all(&mut ctx.ui, &an_in);
+                    }
+                    _ => {}
                 }
-                DomainTab::Analytics
-                    if dirty.intersects(
-                        DirtyFlags::CHART1_BASE
-                            | DirtyFlags::CHART2_RISK
-                            | DirtyFlags::CHART3_BASE
-                            | DirtyFlags::CHART4_BASE,
-                    ) =>
-                {
-                    self.recompute_analytics_cache(book, now_ms);
-                    self.overview_rows_cache = self.engine.collect_overview_rows(
-                        &self.config.scope,
-                        book,
-                        self.warm.tag_filter.as_deref(),
-                    );
-                    let an_in = AnalyticsSyncInput {
-                        is_single_wallet: self.config.scope.is_single_wallet(),
-                        series_mode: self.config.analytics_series,
-                        show_drawdown: self.config.analytics_show_drawdown,
-                        width_tier: self.viewport.width_tier,
-                        privacy: self.config.privacy_mode,
-                        output: &self.analytics_cache,
-                        exposure: &self.exposure_cache,
-                        wallet_rows: &self.overview_rows_cache,
-                        tz: self.last_tz,
-                        lang: &ctx.host.language,
-                    };
-                    self.analytics.sync_all(&mut ctx.ui, &an_in);
-                }
-                _ => {}
             }
         }
 
@@ -2552,47 +2735,74 @@ impl HyperliquidWalletWidget {
 
     fn recompute_analytics_cache(
         &mut self,
-        book: &crate::address_book::AddressBookDocument,
+        target: &DetailTarget,
+        book: &AddressBookDocument,
         now_ms: i64,
     ) {
-        self.sync_pending_wallet_history();
-        let addrs = self
-            .engine
-            .resolve_scope_addresses(&self.config.scope, book);
-        let mut all_fills = Vec::new();
-        let mut all_funding = Vec::new();
-        let mut all_ledger = Vec::new();
+        let addrs = self.engine.resolve_target_addresses(target, book);
         let mut states_ref = Vec::with_capacity(addrs.len());
-        let mut any_fills_trunc = false;
-        let mut any_orders_trunc = false;
         let mut single_portfolio = None;
 
+        self.bundle_compare_cache.clear();
         for &addr in &addrs {
             if let Some(st) = self.engine.state(addr) {
-                all_fills.extend(st.fills.iter().cloned());
-                all_funding.extend(st.funding.iter().cloned());
-                all_ledger.extend(st.ledger.iter().cloned());
-                any_fills_trunc |= st.fills_truncated;
-                any_orders_trunc |= st.orders_truncated;
                 if addrs.len() == 1 {
                     single_portfolio = st.portfolio.as_ref();
                 }
                 states_ref.push(st);
             }
+            if addrs.len() > 1 {
+                let display_name = book
+                    .wallet(addr)
+                    .map(|w| w.display_name())
+                    .unwrap_or_else(|| format_short_address(addr));
+                let metrics = self.engine.account_metrics(addr).unwrap_or_default();
+                self.bundle_compare_cache.push(BundleComparisonRow {
+                    display_name,
+                    metrics,
+                });
+            }
         }
         let price_fn = |k: &str| self.engine.mark_price(k);
-        self.analytics_cache = compute_portfolio_analytics(
-            &all_fills,
-            &all_funding,
-            &all_ledger,
-            single_portfolio,
-            self.config.analytics_range,
-            self.config.analytics_scope,
-            now_ms,
-            &price_fn,
-            any_fills_trunc,
-            any_orders_trunc,
-        );
+        self.analytics_cache = self.coordinator.read_state(|s| {
+            if addrs.len() == 1 {
+                let hist = s.wallet_histories.get(&addrs[0]);
+                let fills = hist.map_or(&[][..], |h| h.fills.as_slice());
+                let funding = hist.map_or(&[][..], |h| h.funding.as_slice());
+                let ledger = hist.map_or(&[][..], |h| h.ledger.as_slice());
+                compute_portfolio_analytics(
+                    fills,
+                    funding,
+                    ledger,
+                    single_portfolio,
+                    self.config.analytics_range,
+                    self.config.analytics_scope,
+                    now_ms,
+                    &price_fn,
+                )
+            } else {
+                let mut all_fills = Vec::new();
+                let mut all_funding = Vec::new();
+                let mut all_ledger = Vec::new();
+                for &addr in &addrs {
+                    if let Some(hist) = s.wallet_histories.get(&addr) {
+                        all_fills.extend(hist.fills.iter().cloned());
+                        all_funding.extend(hist.funding.iter().cloned());
+                        all_ledger.extend(hist.ledger.iter().cloned());
+                    }
+                }
+                compute_portfolio_analytics(
+                    &all_fills,
+                    &all_funding,
+                    &all_ledger,
+                    None,
+                    self.config.analytics_range,
+                    self.config.analytics_scope,
+                    now_ms,
+                    &price_fn,
+                )
+            }
+        });
         self.exposure_cache = compute_exposure_risk(states_ref, &price_fn);
     }
 }
@@ -2605,10 +2815,10 @@ const fn default_sort_column(kind: TableKind) -> u8 {
         TableKind::OpenOrders => 2,
         TableKind::Twap => 3,
         TableKind::HistoricalOrders
+        | TableKind::LiveFeed
         | TableKind::Fills
         | TableKind::Funding
-        | TableKind::Ledger
-        | TableKind::Overview => 0,
+        | TableKind::Ledger => 0,
     }
 }
 
@@ -2665,8 +2875,6 @@ impl Widget for HyperliquidWalletWidget {
         }
 
         let book_snap = address_book.snapshot();
-        config.reconcile_scope(&book_snap.document);
-
         let mut engine = WalletEngine::new();
         engine.sync_address_book(&book_snap.document);
 
@@ -2675,8 +2883,9 @@ impl Widget for HyperliquidWalletWidget {
 
         let pane_lease = Some(coordinator.register_pane(PaneInterest {
             visible: ctx.is_visible(),
-            focused_wallet: config.scope.focused_wallet(),
-            active_tab: config.active_tab,
+            inspected: None,
+            active_tab: DomainTab::Positions,
+            orders_subtab: config.orders_subtab,
             history_window: config.history_window,
             focus_seq: 1,
         }));
@@ -2684,7 +2893,7 @@ impl Widget for HyperliquidWalletWidget {
         let actions: ActionSink = Rc::new(RefCell::new(Vec::with_capacity(16)));
         let dispatcher = ctx.host.dispatcher.clone();
 
-        let mut shell = ShellDom::mount(
+        let shell = ShellDom::mount(
             init.header_slot,
             init.body_slot,
             &mut ctx.ui,
@@ -2693,16 +2902,40 @@ impl Widget for HyperliquidWalletWidget {
             Rc::clone(&actions),
             dispatcher.clone(),
         );
-        shell.set_sidebar_scroll_y(warm.sidebar_scroll_y);
+        let body_root = shell.body_root();
 
-        let mut overview = OverviewView::mount(
-            shell.overview_host(),
+        let mut master_table = MasterTableView::mount(
+            shell.master_table_host(),
             &mut ctx.ui,
             &ctx.host.language,
-            Rc::clone(&actions),
-            dispatcher.clone(),
+            &actions,
+            &dispatcher,
         );
-        overview.set_scroll_y(ctx.ui.window, warm.overview_scroll_y);
+        master_table.attach_escape_handler(ctx.ui.window, body_root);
+        master_table.set_scroll_y(ctx.ui.window, warm.master_scroll_y);
+
+        let init_show_cards = config.overview_view_mode == OverviewViewMode::Cards;
+        master_table.set_visible(ctx.ui.window, !init_show_cards);
+        let mut master_cards = MasterCardsView::mount(
+            shell.master_cards_host(),
+            &mut ctx.ui,
+            &ctx.host.language,
+            &actions,
+            &dispatcher,
+        );
+        master_cards.attach_escape_handler(ctx.ui.window, body_root);
+        master_cards.set_visible(ctx.ui.window, init_show_cards);
+
+        let mut left_list = LeftListView::mount(
+            shell.left_list_host(),
+            &mut ctx.ui,
+            &ctx.host.language,
+            &actions,
+            &dispatcher,
+        );
+        left_list.set_scroll_y(ctx.ui.window, warm.left_list_scroll_y);
+
+        let preview_card = PreviewCardView::mount(&mut ctx.ui, body_root);
 
         let mut table = TableView::mount(
             shell.table_host(),
@@ -2723,8 +2956,9 @@ impl Widget for HyperliquidWalletWidget {
         let modals = ModalsHost::new(Rc::clone(&actions), dispatcher);
 
         let mut viewport_state = ViewportState::default();
-        let init_w = ctx.ui.window.viewport().width.0.max(360.0);
-        let viewport = viewport_state.update(init_w, config.sidebar_collapsed);
+        let init_vp = ctx.ui.window.viewport();
+        let init_w = init_vp.width.0.max(360.0);
+        let viewport = viewport_state.update(init_w, false);
         let alert_engine = WalletAlertEngine::from_watermarks(warm.alert_watermarks.clone());
         let last_tz = ctx.host.current_time_zone(ctx.reactive);
         let last_venue_gen = ctx.host.venue_tracker_generation();
@@ -2740,25 +2974,41 @@ impl Widget for HyperliquidWalletWidget {
             sound_throttle: WalletSoundThrottle::new(),
             viewport_state,
             viewport,
+            body_size: init_vp,
+            last_win_vp: init_vp,
+            win_pane_margin_w: 0.0,
+            win_pane_margin_h: 0.0,
+            detail_table_margin_h: 66.0,
+            left_list_margin_h: 33.0,
+            last_synced_left_list_h: 0.0,
             dirty: DirtyFlags::all() - DirtyFlags::LOCALE_OR_THEME,
             pane_lease,
             book_waker,
             coord_waker,
+            preview_dwell_abort: None,
             focus_seq: 1,
             last_book_gen: book_snap.generation,
             last_coord_gens: CoordinatorGenerations::default(),
             last_wallet_core_revs: AHashMap::new(),
             last_wallet_hist_revs: AHashMap::new(),
-            pending_hist_sync: false,
             pending_role_check_wallet: None,
             last_venue_gen,
             last_tz,
             last_seen_activity_seq: 0,
             last_ingested_activity_seq: 0,
             was_visible: ctx.is_visible(),
-            overview_sort_mode: 0,
-            overview_rows_cache: Vec::new(),
-            single_top_positions_cache: Vec::new(),
+            detail_target: None,
+            detail_tab: DomainTab::Positions,
+            expanded_sub_wallets: AHashSet::new(),
+            master_projection: MasterProjection::default(),
+            master_proj_rev: 0,
+            master_data_rev: 1,
+            last_master_proj_cards: None,
+            left_list_projection: MasterProjection::default(),
+            left_list_proj_rev: 0,
+            left_list_data_rev: 1,
+            left_list_proj_dirty: true,
+            bundle_compare_cache: Vec::new(),
             activity_cache: VecDeque::new(),
             pending_live_feed_events: Vec::new(),
             live_feed_incremental_valid: false,
@@ -2767,10 +3017,15 @@ impl Widget for HyperliquidWalletWidget {
             table_hover_frozen: false,
             table_sort_deferred: false,
             table_values_may_resort: false,
+            pending_post_layout_sync: false,
+            pending_resize_viewport_sync: false,
             scratch: ProjectionScratch::new(),
             actions,
             shell,
-            overview,
+            master_table,
+            master_cards,
+            left_list,
+            preview_card,
             table,
             analytics,
             modals,
@@ -2788,12 +3043,108 @@ impl Widget for HyperliquidWalletWidget {
                 lease.update(self.current_pane_interest(visible));
             }
             if !visible {
+                self.preview_card.hide(ctx.ui.window);
+                self.cancel_preview_dwell();
                 return;
             }
-            self.dirty |= DirtyFlags::SIDEBAR_VALUES | DirtyFlags::KPI_STRIP;
+            self.dirty |= DirtyFlags::MASTER_PROJECTION | DirtyFlags::LEFT_LIST;
         }
         if !visible {
             return;
+        }
+
+        if self.preview_card.has_pending() {
+            let now_s = ctx.ui.window.clock_s();
+            if self
+                .preview_card
+                .next_dwell_deadline_s()
+                .is_some_and(|dl| now_s >= dl)
+            {
+                let book = self.address_book.snapshot();
+                self.preview_card.tick_dwell(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    now_s,
+                    &book.document,
+                    &self.engine,
+                    ctx.host.language.translate(),
+                );
+                if !self.preview_card.has_pending() {
+                    self.cancel_preview_dwell();
+                }
+            }
+        } else if self.preview_card.is_visible() && ctx.ui.window.active_tooltip().is_some() {
+            self.preview_card.hide(ctx.ui.window);
+        }
+
+        let win_vp = ctx.ui.window.viewport();
+        if (win_vp.width.0 - self.last_win_vp.width.0).abs() > 0.5
+            || (win_vp.height.0 - self.last_win_vp.height.0).abs() > 0.5
+        {
+            let full_width = self.last_win_vp.width.0 > 1.0
+                && (self.body_size.width.0 + self.win_pane_margin_w - self.last_win_vp.width.0)
+                    .abs()
+                    <= 4.0;
+            self.last_win_vp = win_vp;
+            if full_width && win_vp.width.0.is_finite() && win_vp.width.0 > 1.0 {
+                self.actions.borrow_mut().retain(|act| {
+                    !matches!(
+                        act,
+                        ViewAction::BodyResized { .. }
+                            | ViewAction::MasterTableViewportResized
+                            | ViewAction::MasterCardsViewportResized
+                            | ViewAction::TableViewportResized { .. }
+                    )
+                });
+                let est_w = (win_vp.width.0 - self.win_pane_margin_w).max(1.0);
+                let est_h = (win_vp.height.0 - self.win_pane_margin_h).max(1.0);
+                self.body_size = LogicalSize::new(ui::math::px(est_w), ui::math::px(est_h));
+                let next = self
+                    .viewport_state
+                    .update(est_w, self.detail_target.is_some());
+                let prev = self.viewport;
+                self.viewport = next;
+                if self.detail_target.is_none() {
+                    if next.master_toolbar_compact != prev.master_toolbar_compact {
+                        self.dirty |= DirtyFlags::SHELL_CHROME;
+                    }
+                    self.pending_resize_viewport_sync = true;
+                    ctx.ui.window.request_post_layout_sync();
+                } else {
+                    let est_table_w = if next.left_list_visible {
+                        (est_w - crate::viewport::LEFT_LIST_WIDTH_PX - 1.0).max(1.0)
+                    } else {
+                        est_w
+                    };
+                    let est_table_h = (est_h - self.detail_table_margin_h).max(1.0);
+                    self.table.set_viewport_hint(
+                        Some((est_table_w, est_table_h)),
+                        next.width_tier == crate::viewport::WidthTier::Narrow,
+                    );
+                    if next.left_list_visible {
+                        let est_ll_h = (est_h - self.left_list_margin_h).max(1.0);
+                        self.left_list.set_viewport_height_hint(Some(est_ll_h));
+                        self.last_synced_left_list_h = est_ll_h;
+                        self.dirty |= DirtyFlags::LEFT_LIST;
+                    }
+                    if next.left_list_visible != prev.left_list_visible
+                        || next.toolbar_tier != prev.toolbar_tier
+                    {
+                        self.dirty |= DirtyFlags::SHELL_CHROME
+                            | DirtyFlags::DETAIL_CHROME
+                            | DirtyFlags::TOOLBAR_STATE;
+                    }
+                    if self.detail_tab != DomainTab::Analytics {
+                        self.dirty |= DirtyFlags::TABLE_LAYOUT | DirtyFlags::TABLE_VIEWPORT;
+                    } else {
+                        self.dirty |= DirtyFlags::CHART1_BASE
+                            | DirtyFlags::CHART2_RISK
+                            | DirtyFlags::CHART3_BASE
+                            | DirtyFlags::CHART4_BASE;
+                    }
+                    ctx.ui.window.request_post_layout_sync();
+                }
+            }
         }
 
         let has_actions = !self.actions.borrow().is_empty();
@@ -2830,32 +3181,135 @@ impl Widget for HyperliquidWalletWidget {
     }
 
     fn on_layout_ready(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.table.set_viewport_hint(None, false);
+        self.left_list.set_viewport_height_hint(None);
+        let mut drained_table_vp: Option<(f32, f32)> = None;
+        let mut drained_master_vp = false;
+        self.actions.borrow_mut().retain(|act| match *act {
+            ViewAction::BodyResized { .. } => false,
+            ViewAction::MasterTableViewportResized | ViewAction::MasterCardsViewportResized => {
+                drained_master_vp = true;
+                false
+            }
+            ViewAction::TableViewportResized { width, height } => {
+                drained_table_vp = Some((width, height));
+                false
+            }
+            _ => true,
+        });
+        if let Some((w, h)) = drained_table_vp {
+            let (w_changed, h_changed) = self.table.set_viewport(w, h);
+            if self.detail_target.is_some() && self.detail_tab != DomainTab::Analytics {
+                if w_changed {
+                    self.dirty |= DirtyFlags::TABLE_LAYOUT | DirtyFlags::TABLE_VIEWPORT;
+                } else if h_changed {
+                    self.dirty |= DirtyFlags::TABLE_VIEWPORT;
+                }
+            }
+        }
         let rect = ctx.ui.window.node_screen_rect(self.shell.body_root());
         if rect.size.width.0.is_finite() && rect.size.width.0 > 1.0 {
+            let win_vp = ctx.ui.window.viewport();
+            self.last_win_vp = win_vp;
+            if (win_vp.width.0 - rect.size.width.0).abs() <= 48.0 {
+                self.win_pane_margin_w = (win_vp.width.0 - rect.size.width.0).max(0.0);
+                self.win_pane_margin_h = (win_vp.height.0 - rect.size.height.0).max(0.0);
+            }
+            if self.detail_target.is_some() {
+                if self.detail_tab != DomainTab::Analytics {
+                    let tr_h = ctx
+                        .ui
+                        .window
+                        .node_screen_rect(self.table.root())
+                        .size
+                        .height
+                        .0;
+                    if tr_h.is_finite() && tr_h > 1.0 && rect.size.height.0 > tr_h {
+                        self.detail_table_margin_h = (rect.size.height.0 - tr_h).max(0.0);
+                    }
+                }
+                if self.viewport.left_list_visible {
+                    let ll_h = ctx
+                        .ui
+                        .window
+                        .node_screen_rect(self.left_list.list_root())
+                        .size
+                        .height
+                        .0;
+                    if ll_h.is_finite() && ll_h > 1.0 {
+                        if rect.size.height.0 > ll_h {
+                            self.left_list_margin_h = (rect.size.height.0 - ll_h).max(0.0);
+                        }
+                        if (ll_h - self.last_synced_left_list_h).abs() > 0.5 {
+                            self.last_synced_left_list_h = ll_h;
+                            self.dirty |= DirtyFlags::LEFT_LIST;
+                        }
+                    }
+                }
+            }
+            let size_changed = (rect.size.width.0 - self.body_size.width.0).abs() > 0.5
+                || (rect.size.height.0 - self.body_size.height.0).abs() > 0.5;
+            self.body_size = rect.size;
             let next = self
                 .viewport_state
-                .update(rect.size.width.0, self.config.sidebar_collapsed);
+                .update(rect.size.width.0, self.detail_target.is_some());
             if next != self.viewport {
+                let prev = self.viewport;
                 self.viewport = next;
-                self.dirty |= DirtyFlags::SHELL_CHROME
-                    | DirtyFlags::SIDEBAR_LIST
-                    | DirtyFlags::TOOLBAR_STATE
-                    | DirtyFlags::KPI_STRIP
-                    | DirtyFlags::OVERVIEW_POOL
-                    | DirtyFlags::TABLE_LAYOUT
-                    | DirtyFlags::TABLE_VIEWPORT
-                    | DirtyFlags::CHART1_BASE
-                    | DirtyFlags::CHART2_RISK
-                    | DirtyFlags::CHART3_BASE
-                    | DirtyFlags::CHART4_BASE;
+                if self.detail_target.is_none() {
+                    if next.master_toolbar_compact != prev.master_toolbar_compact {
+                        self.dirty |= DirtyFlags::SHELL_CHROME;
+                    }
+                    self.dirty |= DirtyFlags::MASTER_VIEWPORT;
+                } else {
+                    if next.left_list_visible != prev.left_list_visible
+                        || next.toolbar_tier != prev.toolbar_tier
+                    {
+                        self.dirty |= DirtyFlags::SHELL_CHROME
+                            | DirtyFlags::DETAIL_CHROME
+                            | DirtyFlags::TOOLBAR_STATE;
+                    }
+                    if next.left_list_visible && !prev.left_list_visible {
+                        self.dirty |= DirtyFlags::LEFT_LIST;
+                    }
+                    if next.width_tier != prev.width_tier {
+                        self.dirty |= DirtyFlags::TABLE_LAYOUT
+                            | DirtyFlags::TABLE_VIEWPORT
+                            | DirtyFlags::CHART1_BASE
+                            | DirtyFlags::CHART2_RISK
+                            | DirtyFlags::CHART3_BASE
+                            | DirtyFlags::CHART4_BASE;
+                    }
+                }
+            } else if (size_changed || drained_master_vp) && self.detail_target.is_none() {
+                self.dirty |= DirtyFlags::MASTER_VIEWPORT;
+            }
+        }
+        if std::mem::take(&mut self.pending_resize_viewport_sync) {
+            if self.detail_target.is_none() {
+                self.dirty |= DirtyFlags::MASTER_VIEWPORT;
+            } else {
+                if self.viewport.left_list_visible {
+                    self.dirty |= DirtyFlags::LEFT_LIST;
+                }
+                if self.detail_tab != DomainTab::Analytics {
+                    self.dirty |= DirtyFlags::TABLE_VIEWPORT;
+                }
+            }
+        }
+        if std::mem::take(&mut self.pending_post_layout_sync) {
+            if self.detail_target.is_none() {
+                self.dirty |= DirtyFlags::MASTER_PROJECTION;
+            } else {
+                self.dirty |= DirtyFlags::LEFT_LIST | DirtyFlags::TABLE_VIEWPORT;
             }
         }
         self.flush_dirty(ctx);
     }
 
     fn retry(&mut self, _ctx: &mut WidgetContext<'_>) {
-        if let Some(addr) = self.config.scope.focused_wallet() {
-            self.coordinator.retry_wallet(addr);
+        if let Some(target) = &self.detail_target {
+            self.coordinator.retry_target(target);
         } else {
             let _ = self.coordinator.retry_failed_wallets();
         }
@@ -2866,21 +3320,32 @@ impl Widget for HyperliquidWalletWidget {
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.shell
-            .on_theme_or_locale(&mut ctx.ui, &ctx.host.language, &self.config);
-        self.overview
+        self.shell.on_theme_or_locale(
+            &mut ctx.ui,
+            &ctx.host.language,
+            self.detail_tab,
+            &self.config,
+        );
+        self.master_table
             .on_theme_or_locale(&mut ctx.ui, &ctx.host.language);
+        self.master_cards
+            .on_theme_or_locale(&mut ctx.ui, &ctx.host.language);
+        self.left_list
+            .on_theme_or_locale(&mut ctx.ui, &ctx.host.language);
+        self.preview_card.sync_theme(ctx.ui.window, &ctx.ui.theme);
         self.table
             .on_theme_or_locale(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
         self.analytics
             .on_theme_or_locale(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
         self.modals
             .on_theme_or_locale(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
+        self.left_list_proj_dirty = true;
+        self.left_list_data_rev = self.left_list_data_rev.wrapping_add(1);
         self.dirty |= DirtyFlags::SHELL_CHROME
-            | DirtyFlags::SIDEBAR_LIST
+            | DirtyFlags::DETAIL_CHROME
+            | DirtyFlags::MASTER_PROJECTION
+            | DirtyFlags::LEFT_LIST
             | DirtyFlags::TOOLBAR_STATE
-            | DirtyFlags::KPI_STRIP
-            | DirtyFlags::OVERVIEW_POOL
             | DirtyFlags::TABLE_PROJECTION
             | DirtyFlags::TABLE_LAYOUT
             | DirtyFlags::TABLE_VIEWPORT
@@ -2898,17 +3363,22 @@ impl Widget for HyperliquidWalletWidget {
     }
 
     fn dehydrate(&mut self, _ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
-        self.warm.sidebar_scroll_y = self.shell.sidebar_scroll_y();
-        self.warm.overview_scroll_y = self.overview.scroll_y();
+        self.warm.master_scroll_y = match self.config.overview_view_mode {
+            OverviewViewMode::Table => self.master_table.scroll_y(),
+            OverviewViewMode::Cards => self.master_cards.scroll_y(),
+        };
+        self.warm.left_list_scroll_y = self.left_list.scroll_y();
         self.warm.table_scroll_y = self.table.scroll_y();
         self.warm.alert_watermarks = self.alert_engine.clone_watermarks();
         Some(self.warm.clone())
     }
 
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.cancel_preview_dwell();
+        self.shell.dismiss_master_filter(ctx.ui.window);
         self.shell.dismiss_overflow(ctx.ui.window);
         self.modals.close_all(ctx.ui.window);
-        self.overview.unmount(ctx.ui.window);
+        self.preview_card.unmount(ctx.ui.window);
         self.table.unmount(ctx.ui.window);
         self.analytics.unmount(ctx.ui.window);
         self.pane_lease = None;
